@@ -1,6 +1,5 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import { PGlite } from "@electric-sql/pglite";
+import { migrationFiles, readMigration as readMigrationFile } from "./testMigrations";
 import { describe, expect, it, beforeAll } from "vitest";
 
 // The tenant boundary, proven against a real Postgres.
@@ -14,10 +13,13 @@ import { describe, expect, it, beforeAll } from "vitest";
 // SECURITY`, `current_setting(..., true)` and role semantics behave as they do in
 // production. It is a dev dependency; the production adapter uses `pg`.
 
-const MIGRATIONS = ["001_initial.sql", "002_rls.sql", "003_roles.sql"];
+// Read from disk rather than hardcoded: two lanes added migrations 004-006
+// while this file existed, and a fixed list would have gone on passing against
+// a schema production no longer has.
+const MIGRATIONS = migrationFiles();
 
 function migration(name: string): string {
-  return readFileSync(path.join(process.cwd(), "src/lib/db/postgres/migrations", name), "utf8");
+  return readMigrationFile(name);
 }
 
 async function migrated(): Promise<PGlite> {
@@ -55,7 +57,12 @@ async function seed(db: PGlite): Promise<void> {
 }
 
 describe("Postgres migrations", () => {
-  it("apply cleanly and are re-runnable", async () => {
+  // Migrations are applied TWICE here (once, then all again to prove
+  // idempotence), and the set grows as features land — six files today. That is
+  // comfortably past vitest's 5s default on a cold PGlite, so the budget is
+  // explicit rather than leaving a test that fails purely because the schema
+  // got bigger.
+  it("apply cleanly and are re-runnable", { timeout: 30_000 }, async () => {
     const db = await migrated();
     // 002 and 003 are written to be idempotent — a migration runner that
     // re-runs the last version after a crash must not corrupt anything.
