@@ -5,8 +5,8 @@ NEXUSFIT - ΛΙΣΤΑ ΑΡΧΕΙΩΝ ΓΙΑ ΑΝΕΒΑΣΜΑ ΣΤΟΝ HOST (PROJ
 📁 ΑΡΧΕΙΑ ΠΟΥ ΑΝΕΒΑΖΟΥΜΕ ΣΤΟΝ SERVER / GIT:
 ------------------------------------------------------------------------------
 Κώδικας & διαμόρφωση
-  ✅ src/                     (components, API routes, lib, SQLite layer, proxy,
-                               app/globals.css = Tailwind 4 entry + design tokens)
+  ✅ src/                     (components, API routes, lib, Postgres data layer,
+                               proxy, app/globals.css = Tailwind 4 entry + tokens)
   ✅ public/                  (icons, manifest.webmanifest, .well-known/security.txt)
   ✅ package.json             (scripts & dependencies)
   ✅ package-lock.json        (κλειδωμένες εκδόσεις — απαραίτητο για `npm ci`)
@@ -23,14 +23,18 @@ NEXUSFIT - ΛΙΣΤΑ ΑΡΧΕΙΩΝ ΓΙΑ ΑΝΕΒΑΣΜΑ ΣΤΟΝ HOST (PROJ
 
 Deployment & scripts
   ✅ deploy/                  (Dockerfile, docker-compose.yml, Caddyfile,
-                               ecosystem.config.js, backup.mjs, backup-db.sh,
+                               ecosystem.config.js, migrate.mjs, backup.mjs,
+                               backup-db.sh, postgres/init-app-role.sh,
                                start.sh, .env.production.example, οδηγοί)
-  ✅ scripts/                 (create-tenant.mjs, set-tenant-password.mjs,
-                               check-docs-drift.mjs)
+  ✅ deploy/postgres/         (init-app-role.sh — δημιουργεί τον ρόλο της
+                               εφαρμογής με password στην 1η αρχικοποίηση)
+  ✅ scripts/                 (migrate.mjs, create-tenant.mjs,
+                               set-tenant-password.mjs, check-docs-drift.mjs)
+  ✅ src/lib/db/postgres/migrations/  (.sql migrations — διαβάζονται από το runtime image)
 
 Documentation & νομικά
   ✅ README.md                (αρχιτεκτονική, API reference, οδηγίες)
-  ✅ docs/                    (CI.md, MONITORING.md, security/, checklist)
+  ✅ docs/                    (CI.md, MONITORING.md, security/, features/, checklist)
   ✅ SECURITY.md              (υπεύθυνη γνωστοποίηση ευπαθειών)
   ✅ LICENSE                  (AGPL-3.0)
   ✅ NOTICE                   (commercial licensing & trademark)
@@ -51,23 +55,44 @@ Demo (προαιρετικό — μόνο αν δημοσιεύεις το GitHu
   ⛔ site/dist/               (δημιουργείται από το `npm run demo:build`)
   ⛔ deploy/.env              (τα μυστικά — δημιουργείται χειροκίνητα στον host
                                από το deploy/.env.production.example)
-  ⛔ data/*.db                (nexusfit.db + registry.db — δημιουργούνται στην 1η εκκίνηση)
-  ⛔ deploy/backups/          (τοπικά snapshots)
+  ⛔ deploy/backups/          (τα pg_dump archives — τοπικά, μεγάλα)
+
+  ⚠️  ΔΕΝ ΥΠΑΡΧΕΙ ΠΙΑ data/ ΚΑΙ ΔΕΝ ΥΠΑΡΧΕΙ .db ΑΡΧΕΙΟ.
+      Η βάση είναι Postgres (service `postgres` στο compose, volume
+      `nexusfit_pgdata`). Δεν υπάρχει τίποτα να αντιγράψετε ή να εξαιρέσετε εδώ.
+      Αν βρείτε οδηγία που λέει «αντίγραψε το data/», είναι ξεπερασμένη και
+      επικίνδυνη: θα νομίζετε ότι έχετε backup ενώ δεν έχετε.
+
   ⛔ .private/ .omo/ .commandcode/ .codegraph/  (τοπικά artifacts)
 
 ==============================================================================
 ΒΗΜΑΤΑ ΕΚΚΙΝΗΣΗΣ ΣΤΟΝ SERVER
 ==============================================================================
 Docker (προτεινόμενο):
-  1. cp deploy/.env.production.example deploy/.env   (συμπλήρωσε τα μυστικά)
-  2. npm run docker:up
-  3. npm run docker:down                             (για σταμάτημα)
+  1. cp deploy/.env.production.example deploy/.env   (συμπλήρωσε τα μυστικά —
+     και τα ΔΥΟ DSN: DATABASE_URL ως nexusfit_app, MIGRATION_DATABASE_URL ως
+     nexusfit_owner)
+  2. npm run docker:up         (postgres → migrate → app, με αυτή τη σειρά)
+  3. Έλεγχος: `docker compose ... logs migrate` πρέπει να δείξει Exited (0)
+  4. npm run docker:down       (για σταμάτημα — ΟΧΙ με -v, σβήνει τη βάση)
 
-Bare-metal / PM2:
-  1. npm ci
-  2. npm run build
-  3. npm run serve:prod        (ή: pm2 start deploy/ecosystem.config.js)
+Bare-metal / PM2 (χρειάζεται Postgres 17 + client tools στον host):
+  1. Δημιούργησε τη βάση και τον owner ρόλο
+  2. DATABASE_URL='<privileged dsn>' npm run db:migrate   (ΠΡΙΝ την εφαρμογή)
+  3. npm ci
+  4. npm run build
+  5. DATABASE_URL='<app dsn ως nexusfit_app>' npm run serve:prod
+     (ή: pm2 start deploy/ecosystem.config.js)
+
+Backup (ΠΑΝΤΑ pg_dump, ποτέ αντιγραφή αρχείου):
+  Docker:   docker compose ... run --rm --entrypoint sh db_backup -c \
+              'pg_dump -Fc --no-owner --no-password -f /backups/manual-$(date -u +%Y%m%dT%H%M%SZ).dump'
+  Non-Docker: deploy/backup-db.sh  (από cron, ως nexusfit_owner)
+  Restore drill: deploy/HETZNER.md §5 — μην βασιστείτε σε backup που δεν έχετε
+  επαναφέρει ποτέ.
 
 Έλεγχος μετά το deploy:
   curl -fsS https://<domain>/api/health
   curl -s -o /dev/null -w '%{http_code}\n' https://<domain>/api/admin/config   → 401
+  Έλεγχος ρόλου: `select rolsuper from pg_roles where rolname='nexusfit_app'` → f
+==============================================================================

@@ -1,11 +1,16 @@
-# Gym floor plan — design and preparation
+# Gym floor plan — design and integration record
 
-Status: **preparation only**. The portable module and its pure logic exist and are
-tested; the NexusFit admin tab and public display are deliberately **not wired
-up** yet. This document is the contract for that implementation.
+Status: **shipped**, with one correction to the plan below. The portable module,
+the admin tab and the public display are all wired up: `FloorPlanTab` is
+registered in the admin console, `GymFloorPlan` renders the read-only view, and
+the plan persists in its own `floor_plan` table rather than inside `gym_config`.
+Sections 1–8 describe the module's contract and remain accurate; section 9's
+integration plan is the record of how it was wired, and its "persistence"
+assumption was superseded (see *Persistence and performance notes*).
 
 - Module: [`src/modules/gym-floor-plan/`](../../src/modules/gym-floor-plan/README.md)
-- Test files: `src/modules/gym-floor-plan/model.test.ts`, `render.test.ts`
+- Test files: the module's own suite plus the component tests listed under
+  "Gym floor plan module" in the root README.
 - Scope: data model, pure operations, validation, serialization/migrations,
   rendering decision, accessibility, editor UX, integration and portability.
 
@@ -227,10 +232,12 @@ interface FloorPlanLabels {
 }
 ```
 
-- **Persistence:** a host can back the adapter with SQLite, `localStorage`, a
-  file or an API call. NexusFit itself does not need the adapter: the plan lives
-  inside the `gym_config` JSON blob, so it uses `parsePlanValue` /
-  `serializePlan` around the existing config save (section 8).
+- **Persistence:** a host can back the adapter with any store — Postgres,
+  `localStorage`, a file or an API call. NexusFit itself does not use the
+  adapter: the plan is encoded through the codec seam at the HTTP boundary and
+  stored as gzipped `BYTEA` in its own `floor_plan` table, not inside the
+  `gym_config` JSON blob (see the integration notes below and
+  `src/lib/db/postgres/floorPlanPg.ts`).
 - **Theme:** colours must be resolved to `#RRGGBB` because `getInkColor`
   computes contrast. A host that uses CSS variables resolves them before
   passing the theme. `DEFAULT_FLOOR_PLAN_THEME` and
@@ -866,7 +873,7 @@ The module is ready; the following steps touch existing files and are therefore
   `config` / `setConfig` contract.
 - New `src/components/floor-plan/FloorPlanEditor.tsx` (client component) that
   consumes `buildFloorRenderModel` and calls the model functions. Keep it
-  presentational: no direct `fetch`, no SQLite, no `@/lib` imports.
+  presentational: no direct `fetch`, no database access, no `@/lib` imports.
 - Register the tab in `src/app/admin/page.tsx` (existing file edit).
 - Load: `parsePlanValue(config.floorPlan)`; if absent, `createEmptyPlan()`.
 - Save: `serializePlan(plan)` → parse back into the config object (or store the
@@ -900,8 +907,13 @@ The module is ready; the following steps touch existing files and are therefore
 
 ### Persistence and performance notes
 
-- No new SQLite table and no migration: the plan rides in `gym_config`, so
-  tenant isolation, backup and restore already cover it.
+- **Superseded by the shipped implementation.** This note was written when the
+  plan was expected to ride inside `gym_config`. It does not: `site_config.value`
+  is JSONB and cannot hold binary, and a ~100 KB blob would be re-downloaded by
+  every visitor and rewritten by every unrelated admin save. The plan lives in
+  its own `floor_plan` table (`004_floor_plan.sql`) as gzipped `BYTEA`, which is
+  still covered by tenant isolation, backup and restore — one table later rather
+  than zero. The section below stands as the record of that reasoning.
 - Size: a default 12 × 12 empty plan is ~360 B and a realistic sparse plan
   under 1 KB (schema v2 RLE). At the 96 × 96 ceiling the v3 payload is 2 370 B
   for one empty floor and 3 388 B for a realistic one (measured, section 8.3);
