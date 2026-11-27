@@ -13,11 +13,11 @@ export async function canViewOccupancy(req: NextRequest, tenantId: string): Prom
   const staff = await getStaffSession(req, tenantId);
 
   if (
-    isAdminRequest(req, tenantId) ||
+    (await isAdminRequest(req, tenantId)) ||
     staff?.role === "admin" ||
     (staff?.role === "trainer" &&
       hasStaffPermission(staff.role, staff.permissions, "occupancy_view")) ||
-    isLegacyTrainerRequest(req, tenantId)
+    (await isLegacyTrainerRequest(req, tenantId))
   ) {
     return true;
   }

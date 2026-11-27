@@ -260,3 +260,27 @@ export function isUniqueViolation(err: unknown): boolean {
     typeof err === "object" && err !== null && (err as { code?: unknown }).code === UNIQUE_VIOLATION
   );
 }
+
+/**
+ * Epoch milliseconds from whatever a driver returns for TIMESTAMPTZ.
+ *
+ * `DbMemberSession` and `DbStaffSession` declare their timestamps as numbers, and
+ * every caller does arithmetic on them (`expires_at > Date.now()`). A driver
+ * hands back a `Date` or an ISO string instead, and a stray string makes those
+ * comparisons silently false rather than throwing — which is how the first port
+ * let every expired session stay valid.
+ */
+export function toEpochMs(value: unknown): number {
+  if (typeof value === "number") return value;
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+export function toEpochMsOrNull(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  return toEpochMs(value);
+}

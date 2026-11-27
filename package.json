@@ -26,7 +26,9 @@
     "check:docs": "node scripts/check-docs-drift.mjs",
     "test": "vitest run",
     "audit:prod": "npm audit --omit=dev --audit-level=high",
-    "sbom": "npx --yes @cyclonedx/cyclonedx-npm@6.0.1 --ignore-npm-errors --output-file sbom.json"
+    "sbom": "npx --yes @cyclonedx/cyclonedx-npm@6.0.1 --ignore-npm-errors --output-file sbom.json",
+    "db:migrate": "node scripts/migrate.mjs",
+    "db:migrate:status": "node scripts/migrate.mjs --status"
   },
   "dependencies": {
     "lucide-react": "^1.73.0",

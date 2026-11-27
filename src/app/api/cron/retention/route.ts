@@ -26,7 +26,7 @@ export async function POST(req: NextRequest) {
   }
 
   // Retention applies to every tenant, not just the default one.
-  const tenants = listTenants();
+  const tenants = await listTenants();
   let removed = 0;
   let visitsClosed = 0;
   let idleVisitsClosed = 0;

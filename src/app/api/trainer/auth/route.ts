@@ -70,7 +70,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const cookie = buildStaffSessionCookie(tenantId, account);
+      const cookie = await buildStaffSessionCookie(tenantId, account);
       if (!cookie) {
         return NextResponse.json(
           { success: false, error: "Το session δεν έχει ρυθμιστεί (SESSION_SECRET)." },
@@ -88,7 +88,7 @@ export async function POST(req: NextRequest) {
       return res;
     }
 
-    if (!trainerCredentialsConfigured(tenantId)) {
+    if (!(await trainerCredentialsConfigured(tenantId))) {
       return NextResponse.json(
         { success: false, error: "Η πρόσβαση προσωπικού δεν έχει ρυθμιστεί." },
         { status: 503 }
@@ -102,7 +102,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const cookie = buildTrainerSessionCookie(tenantId);
+    const cookie = await buildTrainerSessionCookie(tenantId);
     if (!cookie) {
       return NextResponse.json(
         { success: false, error: "Το session δεν έχει ρυθμιστεί (SESSION_SECRET)." },

@@ -34,6 +34,8 @@ Log in with member code `NX-8492` / PIN `1234`, or open `/admin` with the
 ```bash
 npm test               # 200+ unit tests
 npm run check:docs     # docs-vs-code drift
+npm run db:migrate     # apply Postgres migrations (needs DATABASE_URL)
+npm run db:migrate:status  # list applied and pending migrations
 npm run docker:up      # production stack (needs deploy/.env — see Deployment)
 ```
 
@@ -305,6 +307,7 @@ NexusFit/
 │   └── 50_RULES_WEBSITE_CHECKLIST.txt  30 anti-patterns + 20 essential features
 │
 ├── scripts/
+│   ├── migrate.mjs               Apply Postgres migrations (npm run db:migrate)
 │   ├── create-tenant.mjs         Tenant provisioning CLI (npm run tenant:create)
 │   ├── set-tenant-password.mjs   Rotate admin/trainer passwords (npm run tenant:password)
 │   └── check-docs-drift.mjs      Docs-vs-code drift check (npm run check:docs)
@@ -487,7 +490,8 @@ returns `503`.
 | `MEMBER_SESSION_TOUCH_SECONDS` | No | `60` | Minimum interval between `last_seen_at` writes; avoids a database write on every polling request. |
 | `MEMBER_SESSION_MAX_ACTIVE` | No | `10` | Maximum active sessions per member (1–100); the oldest sessions are revoked when a new login exceeds the cap. |
 | `CRON_SECRET` | For retention | — | Shared secret required by `POST /api/cron/retention`. The route returns `503` if unset. |
-| `SQLITE_DATA_DIR` | No | `<cwd>/data` | Directory for the SQLite files: `nexusfit.db` (default tenant), `registry.db` (tenant registry) and one database per additional tenant. Useful on read-only filesystems (e.g. Vercel → `/tmp`). When `VERCEL` is set and this is missing, the app falls back to `/tmp/nexusfit` and logs a warning. |
+| `DATABASE_URL` | **Yes** | — | Postgres DSN, e.g. `postgres://nexusfit_app:...@localhost:5432/nexusfit`. NexusFit stores everything in Postgres; there is no embedded-database fallback. The app must connect as a **non-superuser** role (`nexusfit_app`), because a superuser bypasses Row Level Security and every tenant would see every other tenant's rows. |
+| `DATABASE_POOL_MAX` | No | `10` | Maximum pooled connections. Ten is deliberate for a single gym on a 4 GB VPS, where Postgres' default of 100 would be the largest memory consumer on the box. |
 | `DEMO_MODE` | No | — | One-variable demo setup: seeds the demo members (`NX-8492` / `NX-3109`, PIN `1234`), the admin password `admin1`, the trainer password `trainer1` and a known demo session secret, even when `NODE_ENV=production`. **Never on a real deployment.** |
 | `SEED_DEMO_MEMBERS` | No | — | Narrower alternative to `DEMO_MODE`: seeds only the demo members (`NX-8492` / `NX-3109`, PIN `1234`) in production. Demo instances only. |
 | `TRAINER_PASSWORD` | No | — | Optional legacy shared trainer password for the default tenant. Staff trainer accounts created in Admin → Προσωπικό do not depend on it. Unset in production disables only the legacy shared login; development/demo fall back to `trainer1`. Rotate with `npm run tenant:password -- default trainer '<new>'`. |
@@ -520,6 +524,7 @@ opens the tenant's database, creates the schema and seeds defaults on first use.
 | Table | Key columns | Notes |
 |---|---|---|
 | `members` | `id`, `member_code` (unique), `email` (unique), `pin_code`, `tier_name`, `has_ai_access`, `subscription_status`, `expires_at`, `created_at` | `pin_code` stores an `scrypt:…` hash. |
+| `schema_migrations` | `version` (PK), `name`, `applied_at` | One row per applied migration. The runner inserts it in the same transaction as the DDL, so a failed migration leaves no trace. Applied by a single-writer Job, not by the app on boot. |
 | `workout_plans` | `id`, `member_id` (FK → members, `ON DELETE CASCADE`), `split_name`, `split_type`, `days_per_week`, `session_duration`, `plan_json`, `created_at` | `plan_json` is the full `GeneratedWorkoutPlan` (capped at 64 KB). |
 | `exercise_logs` | `id`, `member_id` (FK → members, `ON DELETE CASCADE`), `exercise_name`, `weight_kg`, `reps`, `logged_at` | Server-synced progressive-overload weight logs; ordered newest first and deleted with the member. |
 | `lead_inquiries` | `id`, `full_name`, `email`, `phone`, `goal`, `preferred_plan`, `notes`, `status`, `created_at` | `status`: `pending` / `contacted` / `registered`. |
@@ -991,6 +996,14 @@ on every push to `main` (`.github/workflows/pages.yml`).
 | `src/components/floor-plan/cellStyle.test.ts` | Brush → cell and brush → style mapping, the `--fp-*` theme properties, and grid/cell inline styles. |
 | `src/components/floor-plan/dimensions.test.ts` | Grid dimension parsing and bounds errors, and the axis label used by the size controls. |
 | `src/components/floor-plan/labels.test.ts` | Greek labels, the square-count declension in both grammatical cases, and the curated colour palette. |
+| `src/lib/db/postgres/membersPg.test.ts` | Members, identity, sessions and logs: PIN hashing, a PIN change revoking every session while a rename does not, the session cap under concurrent logins, GDPR erasure cascading to leads, and JSONB plan export. |
+| `src/lib/db/postgres/visitsPg.test.ts` | Occupancy and access: check-in/check-out, the one-open-visit-per-member constraint under a real race, re-entry cooldown, idle and stale closing, and access-event purges. |
+| `src/lib/db/postgres/staffPg.test.ts` | Staff accounts and sessions: CRUD with permission JSON, password rotation revoking live sessions, and the hash never reaching the admin projection. |
+| `src/lib/db/postgres/auditPg.test.ts` | Append-only audit: paging, filtering, actor anonymisation on account deletion, and the 12-month purge. |
+| `src/lib/db/postgres/configPg.test.ts` | Gym config merge: forced legal-disclosure titles, preserved custom sections, appended defaults, and the template-address migration. |
+| `src/lib/db/postgres/contentPg.test.ts` | Notifications, leads and content: idempotent generation by dedupe key, read/unread transitions, and lead status flow. |
+| `src/lib/db/postgres/floorPlanPg.test.ts` | The floor-plan payload: gzipped BYTEA round-trip, format envelope, and the corrupt-row path returning no plan rather than throwing. |
+| `src/lib/db/postgres/repository.test.ts` | The assembled repository: all seven factory surfaces composing into one object, a member driven across visits/audit/config in one flow, and cross-tenant isolation between surfaces written independently. |
 | `src/lib/db/postgres/rls.test.ts` | Tenant isolation against a real Postgres (PGlite): one tenant cannot read, write or address another's rows, an unset tenant sees nothing, the boundary survives many sequential transactions, and the app role is denied DDL. Also asserts `FORCE ROW LEVEL SECURITY` on every tenant table — without it the table owner bypasses every policy. |
 | `src/app/api/admin/floor-plan/legacyUpgrade.test.ts` | Upgrade path: a database written by the pre-gzip build is migrated on boot and its schema-v2 TEXT row still loads through both route handlers, then is rewritten as the current binary form on the next save. |
 | `src/components/floor-plan/stroke.test.ts` | Pure Bresenham stroke: a dragged stroke covers the expected squares and a single point stays a single cell. |

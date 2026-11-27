@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { hashPin } from "@/lib/passwordHash";
 import type { Repository } from "../repository";
-import type { DbStaffAccount, StaffAccount, StaffRole } from "../types";
-import { toIso, toIsoOrNull, type PgQueryable, type TenantDb } from "./client";
+import type { DbStaffAccount, DbStaffSession, StaffAccount, StaffRole } from "../types";
+import { toEpochMs, toIso, toIsoOrNull, type PgQueryable, type TenantDb } from "./client";
 
 // Named staff accounts (admin/trainer), against Postgres.
 //
@@ -35,6 +35,10 @@ type StaffRepository = Pick<
   | "updateStaff"
   | "deleteStaff"
   | "touchStaffLogin"
+  | "createStaffSession"
+  | "getStaffSessionRow"
+  | "revokeStaffSession"
+  | "revokeAllStaffSessions"
 >;
 
 interface StaffRow {
@@ -293,6 +297,87 @@ export function createStaffPg(db: TenantDb): StaffRepository {
             "UPDATE staff_accounts SET last_login_at = now(), updated_at = now() WHERE id = $1",
             [id]
           );
+        })
+      );
+    },
+    async createStaffSession(input) {
+      // The row is upserted and un-revoked on re-issue: logging in again with the
+      // same hashed id must produce a live session, not silently keep an older
+      // revoked one. `patient` reuse of an id is what a re-login within the same
+      // second looks like.
+      if (!input.id || !input.actorKey || !input.role || !Number.isFinite(input.expiresAt)) {
+        return false;
+      }
+      const createdAt = Number.isFinite(input.createdAt) ? Number(input.createdAt) : Date.now();
+      return safe("createStaffSession", false, () =>
+        db.run(async (tx) => {
+          await tx.query(
+            `INSERT INTO staff_sessions
+               (id, tenant_id, actor_key, role, created_at, expires_at, revoked_at)
+             VALUES ($1, current_setting('app.tenant_id', true), $2, $3, $4, $5, NULL)
+             ON CONFLICT (id) DO UPDATE SET
+               actor_key = excluded.actor_key,
+               role = excluded.role,
+               created_at = excluded.created_at,
+               expires_at = excluded.expires_at,
+               revoked_at = NULL`,
+            [input.id, input.actorKey, input.role, new Date(createdAt), new Date(input.expiresAt)]
+          );
+          return true;
+        })
+      );
+    },
+
+    async getStaffSessionRow(id) {
+      if (!id) return null;
+      return safe("getStaffSessionRow", null as DbStaffSession | null, () =>
+        db.run(async (tx) => {
+          const rows = await tx.query<Record<string, unknown>>(
+            `SELECT id, actor_key, role, created_at, expires_at, revoked_at
+               FROM staff_sessions WHERE id = $1`,
+            [id]
+          );
+          const row = rows.rows[0];
+          if (!row) return null;
+          // Epoch milliseconds, because callers compare `expires_at > Date.now()`.
+          return {
+            id: String(row.id),
+            actor_key: String(row.actor_key),
+            role: String(row.role),
+            created_at: toEpochMs(row.created_at),
+            expires_at: toEpochMs(row.expires_at),
+            revoked_at: row.revoked_at === null || row.revoked_at === undefined
+              ? null
+              : toEpochMs(row.revoked_at),
+          } as DbStaffSession;
+        })
+      );
+    },
+
+    async revokeStaffSession(id, revokedAt) {
+      if (!id) return false;
+      return safe("revokeStaffSession", false, () =>
+        db.run(async (tx) => {
+          const result = await tx.query(
+            `UPDATE staff_sessions SET revoked_at = $2
+              WHERE id = $1 AND revoked_at IS NULL`,
+            [id, new Date(revokedAt)]
+          );
+          return (result.rowCount ?? 0) > 0;
+        })
+      );
+    },
+
+    async revokeAllStaffSessions(actorKey, revokedAt) {
+      if (!actorKey) return 0;
+      return safe("revokeAllStaffSessions", 0, () =>
+        db.run(async (tx) => {
+          const result = await tx.query(
+            `UPDATE staff_sessions SET revoked_at = $2
+              WHERE actor_key = $1 AND revoked_at IS NULL`,
+            [actorKey, new Date(revokedAt)]
+          );
+          return result.rowCount ?? 0;
         })
       );
     },

@@ -12,31 +12,7 @@ import type {
   MemberUpdateResult,
 } from "../types";
 import type { TenantDb } from "./client";
-import { toIso, toIsoOrNull } from "./client";
-
-/**
- * Epoch milliseconds from whatever a driver returns for TIMESTAMPTZ.
- *
- * `DbMemberSession` declares these fields as numbers and every caller does
- * arithmetic on them (`session.expires_at <= Date.now()`). Returning the driver's
- * Date or ISO string would make those comparisons silently false rather than
- * throwing — which is exactly how the first port of this module let every
- * expired session stay valid.
- */
-function toEpochMs(value: unknown): number {
-  if (typeof value === "number") return value;
-  if (value instanceof Date) return value.getTime();
-  if (typeof value === "string") {
-    const parsed = Date.parse(value);
-    return Number.isFinite(parsed) ? parsed : 0;
-  }
-  return 0;
-}
-
-function toEpochMsOrNull(value: unknown): number | null {
-  if (value === null || value === undefined) return null;
-  return toEpochMs(value);
-}
+import { toEpochMs, toEpochMsOrNull, toIso, toIsoOrNull } from "./client";
 
 /**
  * Members, identity, server-side sessions, exercise logs and saved plans.

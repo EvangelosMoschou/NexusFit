@@ -38,6 +38,14 @@ export interface TestDatabase {
    * verification rather than a bypass.
    */
   seedDemoMember(tenantId?: string): Promise<{ id: string; memberCode: string }>;
+  /**
+   * Re-points the process pool at this database.
+   *
+   * A test that deliberately nulls the pool (to prove the tenant cache serves a
+   * stale answer during an outage) must put it back, or every later case in the
+   * file runs with no database at all.
+   */
+  reinstallPool(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -76,15 +84,31 @@ export async function createTestDatabase(): Promise<TestDatabase> {
 
   // `getRepository()` calls `getPool()`; point it at this database for the whole
   // file. PGlite's query shape satisfies what the repository needs.
-  setTestPool({
-    query: (text: string, params?: readonly unknown[]) =>
-      db.query(text, params as unknown[]) as Promise<never>,
-    connect: async () => ({
+  const reinstallPool = async (): Promise<void> => {
+    setTestPool({
       query: (text: string, params?: readonly unknown[]) =>
         db.query(text, params as unknown[]) as Promise<never>,
-      release: () => undefined,
-    }),
-  } as never);
+      // `transaction` MUST be forwarded. `withTenant()` detects a driver that
+      // offers one and uses it for per-callback exclusivity; without it every
+      // unit of work falls back to explicit BEGIN/COMMIT on one shared
+      // connection, so two concurrent repository calls can interleave their
+      // BEGINs into a single transaction. That would let a concurrency test pass
+      // for the wrong reason — the exact class of false green this suite is
+      // supposed to prevent.
+      transaction: (fn: (tx: unknown) => Promise<unknown>) =>
+        (db as unknown as { transaction: (f: unknown) => Promise<unknown> }).transaction(fn),
+      connect: async () => ({
+        query: (text: string, params?: readonly unknown[]) =>
+          db.query(text, params as unknown[]) as Promise<never>,
+        transaction: (fn: (tx: unknown) => Promise<unknown>) =>
+          (db as unknown as { transaction: (f: unknown) => Promise<unknown> }).transaction(fn),
+        release: () => undefined,
+      }),
+    } as never);
+    resetRepositoryCache();
+  };
+
+  await reinstallPool();
 
   const seedDemoMember = async (
     tenantId = "gym-a"
@@ -104,5 +128,5 @@ export async function createTestDatabase(): Promise<TestDatabase> {
     return { id, memberCode };
   };
 
-  return { db, reset, seedDemoMember, close };
+  return { db, reset, seedDemoMember, reinstallPool, close };
 }

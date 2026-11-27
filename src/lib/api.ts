@@ -34,7 +34,7 @@ export function adminRoute(
     const tenantId = resolveTenantIdFromHeaders(req.headers);
 
     let staff: StaffSession | null = null;
-    if (!isAdminRequest(req, tenantId)) {
+    if (!(await isAdminRequest(req, tenantId))) {
       staff = await getStaffSession(req, tenantId);
       if (staff?.role !== "admin") {
         return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 401 });

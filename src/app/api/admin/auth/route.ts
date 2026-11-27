@@ -19,7 +19,7 @@ export async function POST(req: NextRequest) {
     // gym has its own admin credentials.
     const tenantId = resolveTenantIdFromHeaders(req.headers);
 
-    if (!adminCredentialsConfigured(tenantId)) {
+    if (!(await adminCredentialsConfigured(tenantId))) {
       return NextResponse.json(
         { success: false, error: "Tenant not configured" },
         { status: 503 }
@@ -85,7 +85,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const cookie = buildStaffSessionCookie(tenantId, account);
+      const cookie = await buildStaffSessionCookie(tenantId, account);
       if (!cookie) {
         return NextResponse.json(
           { success: false, error: "Το session δεν έχει ρυθμιστεί (SESSION_SECRET)." },
@@ -110,7 +110,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const cookie = buildAdminSessionCookie(tenantId);
+    const cookie = await buildAdminSessionCookie(tenantId);
     if (!cookie) {
       return NextResponse.json(
         { success: false, error: "Το session δεν έχει ρυθμιστεί (SESSION_SECRET)." },

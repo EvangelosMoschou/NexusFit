@@ -1,7 +1,4 @@
-import { afterAll, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
 
 // Admin CRUD for the floor plan. The stored row is a raw JSON string; the plan
@@ -9,8 +6,6 @@ import { NextRequest } from "next/server";
 // validate-then-canonicalize on write, the module's issues on a `400`, the
 // editor's read shape, idempotent delete, and the `adminRoute` guard.
 
-const tempDir = mkdtempSync(path.join(tmpdir(), "nexusfit-admin-floorplan-"));
-process.env.SQLITE_DATA_DIR = tempDir;
 process.env.ADMIN_PASSWORD = "test-admin-password";
 process.env.SESSION_SECRET = "test-session-secret-for-floor-plan-routes";
 
@@ -20,12 +15,41 @@ import { adminSessionToken } from "@/lib/adminAuth";
 import { getRepository } from "@/lib/db";
 import { createEmptyPlan, serializePlan } from "@/modules/gym-floor-plan";
 import type { GymFloorPlan } from "@/modules/gym-floor-plan";
+import { createTestDatabase, type TestDatabase } from "@/lib/db/postgres/testDatabase";
+import { seedDefaultTenant } from "@/lib/tenants";
+import { DEFAULT_TENANT_ID } from "@/lib/db/tenant";
 
-afterAll(() => {
-  rmSync(tempDir, { recursive: true, force: true });
+// A real Postgres, and a real admin session minted against it.
+//
+// The token used to be issued at module scope because SQLite had already created
+// its database by import time. Postgres needs the database to exist first, so the
+// session is issued in `beforeAll` — and this file is why `adminRoute` awaiting
+// `isAdminRequest` matters: without that await every request below would have been
+// accepted as authenticated.
+let store: TestDatabase;
+let adminToken: string;
+
+beforeAll(async () => {
+  store = await createTestDatabase();
 });
 
-const adminToken = adminSessionToken("default")!;
+beforeEach(async () => {
+  // Order matters: reset first, THEN mint the token, because `adminSessionToken`
+  // persists a staff session row and derives it from the tenant's password hash.
+  // Minting it in `beforeAll` left it pointing at a tenant that the first
+  // `reset()` had already deleted, and every request then answered 401.
+  await store.reset();
+  // `localhost` resolves to the DEFAULT tenant, so the session must be minted for
+  // it. Minting for gym-a worked and then every request answered 401, because
+  // `adminRoute` resolved a different tenant than the cookie was issued for —
+  // which is the isolation behaving correctly, not a failure.
+  await seedDefaultTenant();
+  adminToken = (await adminSessionToken(DEFAULT_TENANT_ID))!;
+});
+
+afterAll(async () => {
+  await store.close();
+});
 
 function request(init: { method?: string; body?: unknown; cookie?: string } = {}): NextRequest {
   const host = "localhost";

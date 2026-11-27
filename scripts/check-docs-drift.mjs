@@ -274,14 +274,32 @@ function envExampleVars() {
 }
 
 // 10. Every created table should appear in the README data-layer table.
+//
+// The schema lives in the Postgres migrations now, one file per version, so this
+// scans the directory rather than a single known path. It previously read
+// `src/lib/sqliteDb.ts` directly and crashed with ENOENT the moment that file was
+// deleted — a checker that fails on a legitimate refactor is worse than no
+// checker, because the failure looks like a docs problem.
 {
-  const schema = read("src/lib/sqliteDb.ts");
-  for (const match of schema.matchAll(/CREATE TABLE (?:IF NOT EXISTS )?([a-z_]+)/g)) {
-    if (readme.includes(`\`${match[1]}\``)) continue;
-    warn(
-      "table-undocumented",
-      `table \`${match[1]}\` is created in src/lib/sqliteDb.ts but not in the README schema table.`
-    );
+  const migrationsDir = "src/lib/db/postgres/migrations";
+  let files = [];
+  try {
+    files = fs.readdirSync(path.join(ROOT, migrationsDir))
+      .filter((name) => name.endsWith(".sql"))
+      .sort();
+  } catch {
+    warn("schema-unreadable", `cannot read ${migrationsDir}; table coverage was not checked.`);
+  }
+
+  for (const file of files) {
+    const schema = read(`${migrationsDir}/${file}`);
+    for (const match of schema.matchAll(/CREATE TABLE (?:IF NOT EXISTS )?([a-z_]+)/g)) {
+      if (readme.includes(`\`${match[1]}\``)) continue;
+      warn(
+        "table-undocumented",
+        `table \`${match[1]}\` is created in ${file} but not in the README schema table.`
+      );
+    }
   }
 }
 

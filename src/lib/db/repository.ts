@@ -21,6 +21,8 @@ import {
   DbMemberSession,
   MemberSessionInput,
   StaffAccount,
+  DbStaffSession,
+  StaffSessionInput,
   StaffInput,
   StaffUpdate,
   VisitWithMember,
@@ -156,6 +158,17 @@ export interface Repository {
   getUnreadNotificationCount(memberId: string): Promise<number>;
   markMemberNotificationRead(memberId: string, notificationId: string): Promise<boolean>;
   markAllMemberNotificationsRead(memberId: string): Promise<number>;
+
+  // Server-side staff/admin/trainer sessions.
+  //
+  // These used to live in `db/staffSessions.ts` and reach around the seam by
+  // opening a SQLite handle directly. They belong here: a session is checked on
+  // every admin request, and a cookie that survives a logout is exactly the kind
+  // of defect the isolation work exists to prevent.
+  createStaffSession(input: StaffSessionInput): Promise<boolean>;
+  getStaffSessionRow(id: string): Promise<DbStaffSession | null>;
+  revokeStaffSession(id: string, revokedAt: number): Promise<boolean>;
+  revokeAllStaffSessions(actorKey: string, revokedAt: number): Promise<number>;
 
   // Staff accounts (admins/trainers)
   listStaff(): Promise<StaffAccount[]>;
