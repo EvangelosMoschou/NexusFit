@@ -1,6 +1,18 @@
 # Postgres adapter + Kubernetes: design
 
-Status: **proposal — no SQL written yet.** Approve or amend before implementation.
+Status: **proposal, partly shipped.** The adapter and the tenancy model it
+recommends (Option A — one schema, `tenant_id` on every table, enforced by Row
+Level Security) were implemented: see `src/lib/db/postgres/` and the six
+migrations beside it, with `rls.test.ts` as the isolation proof this document
+asks for in Section 3. The **Kubernetes half was not built** — there is no Helm
+chart, no k3d smoke test and no `test-postgres` CI job in this repository.
+
+Everything below is the original proposal, kept as the record of why the tenancy
+model was chosen; read Sections 1–4 and 11 as the reasoning, and the sections
+that assume a two-backend, opt-in world (`DATABASE_URL` unset means SQLite,
+Section 5, and the "two migration systems" risk in Section 11) as **superseded**:
+SQLite was deleted, so Postgres is the only backend and there is one migration
+system.
 
 ## 1. Goal and non-goals
 
