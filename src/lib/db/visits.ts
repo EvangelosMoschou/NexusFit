@@ -51,7 +51,9 @@ function closeVisitsWithWindow(
   let closed = 0;
   for (const row of rows) {
     const baseIso =
-      baseField === "last_activity_at" ? (row.last_activity_at ?? row.checked_in_at) : row.checked_in_at;
+      baseField === "last_activity_at"
+        ? (row.last_activity_at ?? row.checked_in_at)
+        : row.checked_in_at;
     const result = update.run(boundedCheckoutIso(baseIso, windowMs, nowMs), row.id);
     closed += Number(result.changes);
   }

@@ -15,6 +15,30 @@ import type { TenantDb } from "./client";
 import { toIso, toIsoOrNull } from "./client";
 
 /**
+ * Epoch milliseconds from whatever a driver returns for TIMESTAMPTZ.
+ *
+ * `DbMemberSession` declares these fields as numbers and every caller does
+ * arithmetic on them (`session.expires_at <= Date.now()`). Returning the driver's
+ * Date or ISO string would make those comparisons silently false rather than
+ * throwing — which is exactly how the first port of this module let every
+ * expired session stay valid.
+ */
+function toEpochMs(value: unknown): number {
+  if (typeof value === "number") return value;
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+function toEpochMsOrNull(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  return toEpochMs(value);
+}
+
+/**
  * Members, identity, server-side sessions, exercise logs and saved plans.
  *
  * Ported from `src/lib/db/members.ts` and `src/lib/db/memberSessions.ts`, which
@@ -369,10 +393,16 @@ export function createMembersPg(
           if (!trimmed) return null;
 
           // Login accepts a member code OR an email, as it did under SQLite.
+          //
+          // Two parameters, not one: member codes are stored upper-cased, while
+          // emails are stored lower-cased. Passing one upper-cased value to both
+          // comparisons made an email login impossible — the code branch matched
+          // and the email branch compared lower(email) against an upper-cased
+          // string, so it never could.
           const rows = await tx.query<MemberRow>(
             `SELECT ${ADMIN_COLUMNS}, pin_code FROM members
-              WHERE member_code = $1 OR lower(email) = lower($1) LIMIT 1`,
-            [trimmed.toUpperCase()]
+              WHERE member_code = $1 OR lower(email) = $2 LIMIT 1`,
+            [trimmed.toUpperCase(), trimmed.toLowerCase()]
           );
           const row = rows.rows[0];
           if (!row) return null;
@@ -470,10 +500,10 @@ export function createMembersPg(
           return {
             session_id_hash: String(row.session_id_hash),
             member_id: String(row.member_id),
-            created_at: toIso(row.created_at),
-            last_seen_at: toIso(row.last_seen_at),
-            expires_at: toIso(row.expires_at),
-            revoked_at: toIsoOrNull(row.revoked_at),
+            created_at: toEpochMs(row.created_at),
+            last_seen_at: toEpochMs(row.last_seen_at),
+            expires_at: toEpochMs(row.expires_at),
+            revoked_at: toEpochMsOrNull(row.revoked_at),
             ip: (row.ip as string | null) ?? null,
             user_agent: (row.user_agent as string | null) ?? null,
           } as unknown as DbMemberSession;
@@ -549,10 +579,10 @@ export function createMembersPg(
               ({
                 session_id_hash: String(row.session_id_hash),
                 member_id: String(row.member_id),
-                created_at: toIso(row.created_at),
-                last_seen_at: toIso(row.last_seen_at),
-                expires_at: toIso(row.expires_at),
-                revoked_at: toIsoOrNull(row.revoked_at),
+                created_at: toEpochMs(row.created_at),
+                last_seen_at: toEpochMs(row.last_seen_at),
+                expires_at: toEpochMs(row.expires_at),
+                revoked_at: toEpochMsOrNull(row.revoked_at),
                 ip: (row.ip as string | null) ?? null,
                 user_agent: (row.user_agent as string | null) ?? null,
               }) as unknown as DbMemberSession
@@ -576,10 +606,10 @@ export function createMembersPg(
               ({
                 session_id_hash: String(row.session_id_hash),
                 member_id: String(row.member_id),
-                created_at: toIso(row.created_at),
-                last_seen_at: toIso(row.last_seen_at),
-                expires_at: toIso(row.expires_at),
-                revoked_at: toIsoOrNull(row.revoked_at),
+                created_at: toEpochMs(row.created_at),
+                last_seen_at: toEpochMs(row.last_seen_at),
+                expires_at: toEpochMs(row.expires_at),
+                revoked_at: toEpochMsOrNull(row.revoked_at),
                 ip: (row.ip as string | null) ?? null,
                 user_agent: (row.user_agent as string | null) ?? null,
               }) as unknown as DbMemberSession

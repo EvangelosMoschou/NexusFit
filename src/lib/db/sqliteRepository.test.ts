@@ -37,7 +37,9 @@ describe("repository boundary", () => {
   });
 
   it("authenticates a member asynchronously", async () => {
-    expect((await getRepository().authenticateMember("NX-8492", "1234"))?.memberCode).toBe("NX-8492");
+    expect((await getRepository().authenticateMember("NX-8492", "1234"))?.memberCode).toBe(
+      "NX-8492"
+    );
     expect(await getRepository().authenticateMember("NX-8492", "9999")).toBeNull();
   });
 

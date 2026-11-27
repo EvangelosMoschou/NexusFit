@@ -96,8 +96,7 @@ export function getMemberById(
   try {
     const db = getDatabase(tenantId);
     const member = db.prepare("SELECT * FROM members WHERE id = ?").get(memberId) as
-      | DbMember
-      | undefined;
+      DbMember | undefined;
     return member ? buildMemberSession(db, member) : null;
   } catch (err) {
     console.error("[sqliteDb] getMemberById failed:", err);
@@ -152,7 +151,9 @@ export function saveWorkoutPlanToDb(
       Number.isFinite(Number(plan.daysPerWeek)) ? Number(plan.daysPerWeek) : plan.days.length,
       Number.isFinite(Number(plan.sessionDuration)) ? Number(plan.sessionDuration) : 60,
       serialized,
-      typeof plan.createdAt === "string" && plan.createdAt ? plan.createdAt : new Date().toISOString()
+      typeof plan.createdAt === "string" && plan.createdAt
+        ? plan.createdAt
+        : new Date().toISOString()
     );
     return Number(result.changes) > 0;
   } catch (err) {
@@ -270,8 +271,7 @@ export async function updateMemberAdmin(
 
   const db = getDatabase(tenantId);
   const existing = db.prepare("SELECT id FROM members WHERE id = ?").get(id) as
-    | { id: string }
-    | undefined;
+    { id: string } | undefined;
   if (!existing) {
     return { ok: false, code: "not_found", error: "Το μέλος δεν βρέθηκε." };
   }
@@ -343,7 +343,11 @@ export async function updateMemberAdmin(
   if (patch.pinCode !== undefined) {
     const pinCode = typeof patch.pinCode === "string" ? patch.pinCode.trim() : "";
     if (!PIN_RE.test(pinCode)) {
-      return { ok: false, code: "validation", error: "Το PIN πρέπει να αποτελείται από 4-6 ψηφία." };
+      return {
+        ok: false,
+        code: "validation",
+        error: "Το PIN πρέπει να αποτελείται από 4-6 ψηφία.",
+      };
     }
     sets.push("pin_code = ?");
     values.push(await hashPin(pinCode));

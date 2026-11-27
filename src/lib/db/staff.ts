@@ -171,7 +171,10 @@ export async function updateStaffAccount(
 
     db.prepare(`UPDATE staff_accounts SET ${fields.join(", ")} WHERE id = ?`).run(...values, id);
 
-    if (patch.active === false || (typeof patch.password === "string" && patch.password.length > 0)) {
+    if (
+      patch.active === false ||
+      (typeof patch.password === "string" && patch.password.length > 0)
+    ) {
       revokeAllStaffSessions(`staff:${id}`, Date.now(), tenantId);
     }
 

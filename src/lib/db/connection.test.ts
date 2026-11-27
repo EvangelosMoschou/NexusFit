@@ -14,7 +14,13 @@ import { DatabaseSync } from "node:sqlite";
 const tempDir = mkdtempSync(path.join(tmpdir(), "nexusfit-conn-test-"));
 process.env.SQLITE_DATA_DIR = tempDir;
 
-import { DEFAULT_TENANT_ID, getDatabase, getDataDir, getSavedGymConfig, updateSavedGymConfig } from "@/lib/sqliteDb";
+import {
+  DEFAULT_TENANT_ID,
+  getDatabase,
+  getDataDir,
+  getSavedGymConfig,
+  updateSavedGymConfig,
+} from "@/lib/sqliteDb";
 import { defaultGymConfig } from "@/config/gymConfig";
 import { verifyPin } from "@/lib/passwordHash";
 
