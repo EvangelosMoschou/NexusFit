@@ -86,29 +86,51 @@ async function main() {
 
   // ------------------------------------------------------------- 2. app role
   console.log("\n2. application role");
-  // Idempotent, and deliberately WITHOUT a superuser attribute: the whole RLS
-  // guarantee depends on this role never being one.
-  await owner.query(
-    `DO $$
-     BEGIN
-       IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${APP_ROLE}') THEN
-         CREATE ROLE ${APP_ROLE} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
-       END IF;
-     END
-     $$;`
-  );
-  await owner.query(`ALTER ROLE ${APP_ROLE} NOSUPERUSER NOCREATEDB NOCREATEROLE`);
-  // ALTER ROLE ... PASSWORD cannot take a bind parameter, so the value is spliced
-  // through format(%L) by the server, which quotes it properly.
-  // `$1::text`: without the cast Postgres cannot infer the parameter's type in a
-  // `format(...)` call and rejects it with "could not determine data type of
-  // parameter $1". Verified by running this.
-  const alterStatement = (
-    await owner.query(`SELECT format('ALTER ROLE ${APP_ROLE} PASSWORD %L', $1::text) AS stmt`, [
-      appPassword,
+  // `003_roles.sql` already creates the role — WITHOUT a password, because a
+  // secret does not belong in a committed .sql file. So "does the role exist" is
+  // the wrong question: on a fresh database it always does, by the time
+  // migrations have run. The question that matters is whether it has a usable
+  // credential at all.
+  //
+  //   rolpassword IS NULL  -> never set. Provision one; this is the CI path.
+  //   rolpassword set      -> a live deployment. Leave it ALONE.
+  //
+  // An earlier version ran ALTER ROLE ... PASSWORD unconditionally, which silently
+  // re-credentialled a running application and broke it — the symptom appeared
+  // much later as "password authentication failed" with nothing pointing here.
+  const credential = (
+    await owner.query(`SELECT rolpassword IS NULL AS unset FROM pg_authid WHERE rolname = $1`, [
+      APP_ROLE,
     ])
-  ).rows[0].stmt;
-  await owner.query(alterStatement);
+  ).rows;
+
+  if (credential.length === 0) {
+    const createStatement = (
+      await owner.query(
+        `SELECT format('CREATE ROLE ${APP_ROLE} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD %L', $1::text) AS stmt`,
+        [appPassword]
+      )
+    ).rows[0].stmt;
+    await owner.query(createStatement);
+    console.log(`       created role ${APP_ROLE} with a credential`);
+  } else if (credential[0].unset) {
+    // `$1::text` is required: without the cast Postgres cannot infer the
+    // parameter type inside format() and rejects it with "could not determine
+    // data type of parameter $1".
+    const setPassword = (
+      await owner.query(`SELECT format('ALTER ROLE ${APP_ROLE} PASSWORD %L', $1::text) AS stmt`, [
+        appPassword,
+      ])
+    ).rows[0].stmt;
+    await owner.query(setPassword);
+    console.log(`       role ${APP_ROLE} had no credential; set one`);
+  } else {
+    console.log(`       role ${APP_ROLE} already has a credential; left unchanged`);
+  }
+
+  // Asserted unconditionally, because these are not secrets: a role that became a
+  // superuser would void every RLS policy at once.
+  await owner.query(`ALTER ROLE ${APP_ROLE} NOSUPERUSER NOCREATEDB NOCREATEROLE`);
 
   const attrs = await owner.query(
     `SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = $1`,
@@ -120,11 +142,21 @@ async function main() {
 
   const appDsn = withCredentials(ownerDsn, APP_ROLE, appPassword);
   const app = new pg.Client({ connectionString: appDsn });
-  await app.connect();
-  // Honest label: this script PROVISIONS the credential above, so what this
-  // proves is that the CREATE/ALTER ROLE path and the DSN form work over a real
-  // connection — not that some pre-existing password is correct.
-  check("app role authenticates with the credential just provisioned", true);
+  try {
+    await app.connect();
+  } catch (err) {
+    if (/password authentication failed/i.test(err.message)) {
+      console.error(
+        `\n  FAIL the application role already exists with a DIFFERENT password.\n` +
+          `       This script will not overwrite a live credential. Pass the role's\n` +
+          `       current password as POSTGRES_APP_PASSWORD, or drop the role so it\n` +
+          `       is provisioned fresh.`
+      );
+      process.exit(1);
+    }
+    throw err;
+  }
+  check("app role authenticates over TCP", true);
 
   // ------------------------------------------------------------- 3. no DDL
   console.log("\n3. the app role cannot alter its own schema");

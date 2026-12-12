@@ -82,6 +82,20 @@ services:
       # NAME is fixed in the schema (003_roles.sql and SET LOCAL ROLE in
       # src/lib/db/postgres/client.ts), so it is not configurable here.
       POSTGRES_APP_PASSWORD: "${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is required (the app role's password)}"
+    # Postgres' defaults assume a dedicated server: shared_buffers alone would
+    # claim 25% of whatever it thinks the machine has. On a 4 GB box shared with
+    # the app that is the wrong guess, so both the cache and the container are
+    # bounded here. `max_connections` is left at its default; the app pool cap
+    # (DATABASE_POOL_MAX, 10) is what keeps connections sane.
+    mem_limit: "${POSTGRES_MEM_LIMIT:-1g}"
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-256MB}
+      - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE:-768MB}
+      - -c
+      - work_mem=8MB
     volumes:
       - nexusfit_pgdata:/var/lib/postgresql/data
       # Runs once, only when the data volume is empty. Creates `nexusfit_app`
@@ -165,9 +179,22 @@ services:
       # is the correct failure mode for a half-migrated database.
       migrate:
         condition: service_completed_successfully
+    # A hard ceiling below the box's capacity. The heap cap below makes V8 collect
+    # rather than grow; this bounds the whole container (RSS, buffers, native) so a
+    # leak fails one service instead of taking Postgres down with it. Sized for a
+    # 4 GB VPS sharing the machine with Postgres and Caddy.
+    mem_limit: "${APP_MEM_LIMIT:-768m}"
     environment:
       NODE_ENV: production
       PORT: "3000"
+      # V8 sizes its heap from the HOST's RAM, not the container's limit: it
+      # reported 4192 MiB on a 29 GB machine and would report 2144 MiB on a 4 GB
+      # VPS. Unbounded, an allocation spike grows past everything else before the
+      # kernel intervenes. Measured 43 MiB idle and 97 MiB after 400 requests, so
+      # 512 MiB is generous while still failing this process rather than the host.
+      # Deliberately below mem_limit, so V8 collects instead of being OOM-killed
+      # mid-request.
+      NODE_OPTIONS: "${NODE_OPTIONS:---max-old-space-size=512}"
       # The APPLICATION DSN: the non-superuser `nexusfit_app` role. Do not point
       # this at POSTGRES_USER — that role is a superuser and RLS would be void.
       DATABASE_URL: "${DATABASE_URL:?DATABASE_URL is required (app DSN as nexusfit_app, e.g. postgres://nexusfit_app:...@postgres:5432/nexusfit)}"
