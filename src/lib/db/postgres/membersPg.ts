@@ -7,6 +7,8 @@ import type {
   ExerciseLogRow,
   MemberAccess,
   MemberSession,
+  DbMemberAvatar,
+  MemberAvatarMeta,
   MemberSessionInput,
   MemberUpdateInput,
   MemberUpdateResult,
@@ -105,6 +107,10 @@ export function createMembersPg(
   | "listExerciseLogs"
   | "saveExerciseLog"
   | "saveWorkoutPlan"
+  | "setMemberAvatar"
+  | "getMemberAvatar"
+  | "getMemberAvatarMeta"
+  | "deleteMemberAvatar"
 > {
   /**
    * Re-reads a member inside the same transaction, so the write and the read
@@ -710,6 +716,90 @@ export function createMembersPg(
             [plan.id || `plan-${Date.now()}`, memberId, JSON.stringify(plan)]
           );
           return true;
+        })
+      );
+    },
+    async setMemberAvatar(input) {
+      // Upsert: a member has exactly one picture, so re-uploading replaces it
+      // rather than accumulating history. `updated_at` moves so a client can
+      // bust its cache without fetching the bytes.
+      return safe("setMemberAvatar", false, () =>
+        db.run(async (tx) => {
+          const result = await tx.query(
+            `INSERT INTO member_avatars
+               (member_id, tenant_id, data, mime_type, width, height, size_bytes)
+             VALUES ($1, current_setting('app.tenant_id', true), $2, $3, $4, $5, $6)
+             ON CONFLICT (member_id) DO UPDATE SET
+               data = excluded.data,
+               mime_type = excluded.mime_type,
+               width = excluded.width,
+               height = excluded.height,
+               size_bytes = excluded.size_bytes,
+               updated_at = now()`,
+            [input.memberId, input.data, input.mimeType, input.width, input.height, input.sizeBytes]
+          );
+          return (result.rowCount ?? 0) > 0;
+        })
+      );
+    },
+
+    async getMemberAvatar(memberId) {
+      // The one read that returns bytes. Deliberately a separate method from
+      // `getMemberAvatarMeta` so no list path can call the expensive one by
+      // accident.
+      return safe("getMemberAvatar", null as DbMemberAvatar | null, () =>
+        db.run(async (tx) => {
+          const rows = await tx.query<Record<string, unknown>>(
+            `SELECT member_id, data, mime_type, width, height, size_bytes, updated_at
+               FROM member_avatars WHERE member_id = $1`,
+            [memberId]
+          );
+          const row = rows.rows[0];
+          if (!row) return null;
+          return {
+            member_id: String(row.member_id),
+            // `pg` hands BYTEA back as a Buffer already; a driver that returns
+            // hex or an array needs normalising, and this keeps both working.
+            data: Buffer.isBuffer(row.data) ? row.data : Buffer.from(row.data as never),
+            mime_type: String(row.mime_type),
+            width: Number(row.width),
+            height: Number(row.height),
+            size_bytes: Number(row.size_bytes),
+            updated_at: row.updated_at as string | Date,
+          } satisfies DbMemberAvatar;
+        })
+      );
+    },
+
+    async getMemberAvatarMeta(memberId) {
+      return safe("getMemberAvatarMeta", null as MemberAvatarMeta | null, () =>
+        db.run(async (tx) => {
+          const rows = await tx.query<Record<string, unknown>>(
+            `SELECT member_id, mime_type, width, height, size_bytes, updated_at
+               FROM member_avatars WHERE member_id = $1`,
+            [memberId]
+          );
+          const row = rows.rows[0];
+          if (!row) return null;
+          return {
+            member_id: String(row.member_id),
+            mime_type: String(row.mime_type),
+            width: Number(row.width),
+            height: Number(row.height),
+            size_bytes: Number(row.size_bytes),
+            updated_at: row.updated_at as string | Date,
+          } satisfies MemberAvatarMeta;
+        })
+      );
+    },
+
+    async deleteMemberAvatar(memberId) {
+      return safe("deleteMemberAvatar", false, () =>
+        db.run(async (tx) => {
+          const result = await tx.query(`DELETE FROM member_avatars WHERE member_id = $1`, [
+            memberId,
+          ]);
+          return (result.rowCount ?? 0) > 0;
         })
       );
     },

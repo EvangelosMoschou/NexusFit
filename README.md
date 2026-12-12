@@ -380,6 +380,7 @@ NexusFit/
 | File | Responsibility |
 |---|---|
 | `db/` | The storage seam. `repository.ts` is the async `Repository` interface (76 methods), `types.ts` holds the row/transport types, and `index.ts` is `getRepository(tenantId)` — a per-tenant repository cache. `db/postgres/` is the only implementation: `client.ts` (the tenant-scoped transaction, `SET LOCAL ROLE` + `set_config('app.tenant_id')`, and the driver-boundary normalisers), `pool.ts` (the one shared `pg` pool), `repository.ts` (assembles the whole `Repository` from the per-surface factories), and the factories themselves — `membersPg`, `visitsPg`, `staffPg`, `auditPg`, `leadsPg`, `configPg`, `contentPg`, `floorPlanPg`, `mediaPg`. Each factory returns a `Pick<Repository, …>`, so a method added to the interface and implemented nowhere is a compile error. `db/postgres/migrations/` holds the schema. |
+| `images.ts` | Server-side image normalisation for **profile pictures only**: bounds to 512 px, re-encodes to JPEG, applies EXIF orientation and then strips the metadata — including the GPS coordinates a phone photo carries. Venue gallery photos are deliberately left at full resolution, because they are shown at full width. |
 | `tenants.ts` | Tenant registry (the `tenants` table), host → tenant resolution with a 10-second cache, tenant creation. The read path stays synchronous because it answers from that cache — see [Multi-tenancy](#multi-tenancy-many-gyms-one-deployment). |
 | `subscription.ts` | Subscription/tier gating: active flag plus a date comparison, so an expired plan loses premium features. |
 | `memberNotifications.ts` | Idempotent in-app notification generation (expiry, announcements, schedule) with `dedupe_key` hashing. |
@@ -675,6 +676,7 @@ and is under the `tenant_isolation` policy.
 | `tenants` | `id` (PK), `name`, `domains` (JSONB, GIN-indexed), `admin_password_hash`, `trainer_password_hash`, `access_key_hash`, `created_at` | The registry: which gym owns which `Host`. Read by the app; written only by the provisioning CLIs. |
 | `schema_migrations` | `version` (PK), `name`, `applied_at` | One row per applied migration, written in the same transaction as its DDL. |
 | `members` | `id`, `member_code`, `email`, `pin_code`, `tier_name`, `has_ai_access` (BOOLEAN), `subscription_status`, `expires_at` (DATE), `created_at` (TIMESTAMPTZ) | `pin_code` stores an `scrypt:…` hash. `UNIQUE (tenant_id, member_code)` and `UNIQUE (tenant_id, email)` — per gym, not globally, because two gyms may both have an `NX-1000`. |
+| `member_avatars` | `member_id` (PK, FK → `members` ON DELETE CASCADE), `tenant_id`, `data` (BYTEA), `mime_type`, `width`, `height`, `size_bytes`, `updated_at` | Profile pictures, resized server-side to ≤512 px and re-encoded as JPEG with EXIF stripped (~37 KB each). One row per member, replaced on re-upload. Kept out of `media` so a person's face is not published with the venue gallery, and out of `members` so the roster query never drags blobs. The FK cascade means erasing a member removes their photo. |
 | `workout_plans` | `id`, `member_id` (FK → members, `ON DELETE CASCADE`), `plan_json` (JSONB), `created_at` | `plan_json` is the full `GeneratedWorkoutPlan`, stored as a JSON value rather than a string. No size cap is enforced on this path today — the route validates only that a `plan` is present. |
 | `exercise_logs` | `id`, `member_id` (FK → members, `ON DELETE CASCADE`), `exercise_name`, `weight_kg` (NUMERIC), `reps`, `logged_at` | Server-synced progressive-overload weight logs; ordered newest first and deleted with the member. |
 | `member_sessions` | `session_id_hash` (PK), `member_id` (FK → members, `ON DELETE CASCADE`), `created_at`, `last_seen_at`, `expires_at`, `revoked_at`, `ip`, `user_agent` | Server-side member sessions. Only the SHA-256 hash of the session id is stored; expiry and revocation are enforced on every member API. Expired/revoked rows are purged by the retention cron. |
@@ -1167,7 +1169,7 @@ tests at the time of writing.
 
 Database tests do not need a Postgres server. They run against
 `@electric-sql/pglite` — a real Postgres compiled to WASM — created per file,
-with the six migrations applied from disk, so the schema, the policies and the
+with the seven migrations applied from disk, so the schema, the policies and the
 SQL under test are the ones production runs. `testDatabase.ts` installs the
 in-process database as the process-wide pool (`setTestPool`) and clears the
 per-tenant repository cache, which is what keeps two test files from sharing a
@@ -1207,6 +1209,8 @@ Every file below runs against PGlite with the real migrations applied.
 | Test file | Coverage |
 |---|---|
 | `src/lib/db/postgres/rls.test.ts` | The tenant boundary itself: migrations apply cleanly and are re-runnable, `FORCE` (not just `ENABLE`) is set on every tenant table, a tenant sees only its own members, cannot read another's row by primary key, cannot write one, sees nothing when no tenant is set, cannot escape via a `WHERE` clause, stays inside its boundary across many sequential tenants, and is denied DDL as the app role. |
+| `src/lib/images.test.ts` | Profile-picture normalisation against real images: bounds the long edge without upscaling, keeps the aspect ratio, always emits JPEG even from PNG, applies EXIF orientation before stripping it (a photo stored sideways is the classic bug), removes GPS metadata, and rejects text, SVG, empty and oversized uploads. |
+| `src/lib/db/postgres/avatarsPg.test.ts` | Avatar storage on Postgres: one row per member replaced on re-upload, metadata readable without loading bytes, deletion, the foreign-key cascade that removes a photo when a member is erased, and that one tenant cannot read another's picture by exact member id. |
 | `src/lib/db/postgres/repository.test.ts` | The assembled `Repository`: every surface is callable (nothing `undefined`), a member is driven through several surfaces in one flow, separately-written surfaces stay inside their tenant, and one failing surface does not poison the others. |
 | `src/lib/db/postgres/membersPg.test.ts` | Members, identity, sessions and logs: PIN hashing with the hash never returned, malformed payloads rejected rather than thrown, two gyms holding the same member code, a PIN change revoking every session while a rename does not, the session cap under concurrent logins, GDPR erasure cascading to leads, plan JSONB exported as an object, and numeric weight round-trip. |
 | `src/lib/db/postgres/visitsPg.test.ts` | Occupancy and access: counting only open/fresh/recently-active visits, configured capacity and idle window, a zero idle timeout meaning "disabled" rather than "instant", check-in/check-out, re-entry cooldown, stale closing and access-event purges. |

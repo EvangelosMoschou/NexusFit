@@ -22,6 +22,9 @@ import {
   MemberSessionInput,
   StaffAccount,
   DbStaffSession,
+  DbMemberAvatar,
+  MemberAvatarMeta,
+  MemberAvatarInput,
   StaffSessionInput,
   StaffInput,
   StaffUpdate,
@@ -158,6 +161,19 @@ export interface Repository {
   getUnreadNotificationCount(memberId: string): Promise<number>;
   markMemberNotificationRead(memberId: string, notificationId: string): Promise<boolean>;
   markAllMemberNotificationsRead(memberId: string): Promise<number>;
+
+  // Profile pictures.
+  //
+  // The bytes are already normalised when they arrive here — resizing happens in
+  // `src/lib/images.ts` before this is called, so the repository stores what it is
+  // given and never decodes an image itself. Keeping the transform out of the data
+  // layer is what lets `getMemberAvatarMeta` be cheap: it never touches a blob.
+  setMemberAvatar(input: MemberAvatarInput): Promise<boolean>;
+  /** The stored bytes, for serving the picture itself. */
+  getMemberAvatar(memberId: string): Promise<DbMemberAvatar | null>;
+  /** Dimensions and size only — safe to call while listing members. */
+  getMemberAvatarMeta(memberId: string): Promise<MemberAvatarMeta | null>;
+  deleteMemberAvatar(memberId: string): Promise<boolean>;
 
   // Server-side staff/admin/trainer sessions.
   //
