@@ -14,12 +14,23 @@
 
 version: 2
 
+# Dependency PRs target `dev`, not `main`.
+#
+# `main` is production: a merged commit there is what a deployment runs. A version
+# bump is exactly the kind of change that should be exercised against the full gate
+# on `dev` first, especially now that the app carries a native dependency (sharp)
+# and a Postgres schema that a lockfile change can invalidate.
+#
+# Security updates are exempt from this in spirit: they are still delivered to the
+# configured branch, so promote them to main promptly rather than letting them sit.
+
 updates:
   # ---------------------------------------------------------------------------
   # Runtime + toolchain dependencies (package.json / package-lock.json).
   # ---------------------------------------------------------------------------
   - package-ecosystem: npm
     directory: "/"
+    target-branch: dev
     schedule:
       interval: weekly
       day: monday
@@ -84,6 +95,7 @@ updates:
   # ---------------------------------------------------------------------------
   - package-ecosystem: github-actions
     directory: "/"
+    target-branch: dev
     schedule:
       interval: weekly
       day: monday

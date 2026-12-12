@@ -18,9 +18,9 @@ name: CodeQL
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
   schedule:
     # Mondays, 03:41 UTC — offset from the top of the hour to avoid the
     # congested scheduled-workflow window.

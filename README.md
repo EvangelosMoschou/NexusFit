@@ -423,6 +423,47 @@ NexusFit/
 
 ---
 
+## Branching
+
+`main` is production. A commit there is what a deployment runs, so work does not
+land on it directly:
+
+```
+main   ← production. Merged from dev only, and only after the gate is green.
+ └ dev ← integration. Every change lands here first, with CI on it.
+    └ <your branch> ← one feature or fix at a time.
+```
+
+The full gate is the same everywhere, and all of it must pass on `dev` before a
+promotion:
+
+```bash
+npx tsc --noEmit --incremental false
+npx vitest run                 # 919 tests / 69 files
+npm run lint                   # 0 errors
+npm run check:docs             # 0 errors
+npm run build
+npm run demo:build
+npm audit --omit=dev
+```
+
+**Promoting:** `git checkout main && git merge --no-ff dev`. Use `--no-ff` so the
+promotion is a single visible commit and the individual changes stay in `dev`'s
+history rather than being flattened into `main`.
+
+**Dependency updates** target `dev` through `.github/dependabot.yml`, because a
+version bump is exactly the change that should clear the gate before production —
+a lockfile edit can invalidate the native `sharp` build or the Postgres migrations.
+
+**Two things this does not do**, stated so nobody assumes otherwise:
+
+1. `main` is **not protected**. A direct push still bypasses the whole flow. Ask if
+   you want that enforced — it is a repository setting, not a code change.
+2. CI tells you something broke; it cannot tell you the app *feels* right. The
+   floor-plan editor, the admin panel and the member portal have no automated
+   browser coverage, so a manual pass before promoting is still worth the five
+   minutes.
+
 ## Getting Started
 
 **Requirements:** Node.js **26+**, npm, and a **Postgres** server you can reach.
