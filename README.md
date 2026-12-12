@@ -448,7 +448,22 @@ npm run demo:build
 npm audit --omit=dev
 ```
 
-**Promoting:** open a pull request from `dev` to `main` and merge it.
+**Promoting:** open a pull request from a short-lived `release/*` branch to
+`main`, merge it, and let the branch be deleted.
+
+Do **not** open the pull request from `dev` itself. The repository has
+*Delete branches on merge* enabled — which is right, it is what stops merged
+Dependabot branches accumulating — but it deletes whatever branch the PR came
+from, and `dev` is long-lived. Promoting from `dev` deletes it, and the next push
+has to recreate it from `main`:
+
+```bash
+git checkout dev && git merge --ff-only origin/main
+git checkout -b release/seo-2026-12 && git push -u origin release/seo-2026-12
+gh pr create --base main --head release/seo-2026-12
+```
+
+(That is not hypothetical: it happened twice before this note was written.)
 
 `main` is protected, so a direct `git merge` + `git push` is rejected — verified:
 the push fails with *"Changes must be made through a pull request"*. The
