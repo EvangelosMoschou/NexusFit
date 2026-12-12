@@ -70,12 +70,7 @@ export const MemberPortalPage: React.FC<MemberPortalPageProps> = ({
         if (cancelled || !data?.success || !Array.isArray(data.logs)) return;
 
         const serverLogs: ExerciseLog[] = data.logs.map(
-          (row: {
-            exercise_name: string;
-            weight_kg: number;
-            reps: number;
-            logged_at: string;
-          }) => {
+          (row: { exercise_name: string; weight_kg: number; reps: number; logged_at: string }) => {
             const parsed = new Date(row.logged_at);
             const dateLabel = Number.isNaN(parsed.getTime())
               ? row.logged_at
@@ -229,9 +224,26 @@ export const MemberPortalPage: React.FC<MemberPortalPageProps> = ({
             <span className="text-[11px] font-mono text-accent uppercase font-bold">
               Προσωπικός Πίνακας Προπόνησης
             </span>
-            <h1 className="text-2xl sm:text-3xl font-extrabold text-primary tracking-tight mt-1">
-              Καλωσήρθατε, {member.fullName.split(" ")[0]}!
-            </h1>
+            <div className="flex items-center gap-3 mt-1">
+              {/* The member's own photo, if an admin has set one. Hidden when
+                  absent so the header does not show a broken placeholder.
+                  `next/image` would fetch this server-side, without the member
+                  cookie, and cache the result; the browser must fetch it under
+                  the session that is allowed to see it. */}
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/api/member/avatar"
+                alt=""
+                aria-hidden="true"
+                className="w-12 h-12 rounded-full object-cover border border-border shrink-0"
+                onError={(e) => {
+                  e.currentTarget.style.display = "none";
+                }}
+              />
+              <h1 className="text-2xl sm:text-3xl font-extrabold text-primary tracking-tight">
+                Καλωσήρθατε, {member.fullName.split(" ")[0]}!
+              </h1>
+            </div>
             <p className="text-secondary text-xs sm:text-sm mt-1">
               Η προσωπική σας πύλη για προγράμματα προπόνησης, καταγραφή προόδου και καθοδήγηση.
             </p>

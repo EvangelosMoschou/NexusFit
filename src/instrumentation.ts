@@ -77,4 +77,19 @@ export async function register(): Promise<void> {
   for (const warning of warnings) {
     console.warn(`[security] ${warning}`);
   }
+
+  // The one check that is not merely a "weaker setting" warning.
+  //
+  // Every warning above degrades a feature: no cron secret disables the cron, a
+  // short session secret weakens a cookie. Connecting as a superuser is different
+  // in kind — it silently voids the Row Level Security boundary between tenants,
+  // and everything still appears to work because the queries return rows. The
+  // migrations assert the role is NOSUPERUSER; this asserts the *deployment* is
+  // actually using that role, which no SQL file can guarantee.
+  //
+  // Failure is surfaced through `/api/health` rather than thrown here: a process
+  // that cannot boot cannot be diagnosed from its logs, and the health probe is
+  // what makes Compose drain the container instead of routing traffic to it.
+  const { reportRoleBoundary } = await import("./lib/db/postgres/roleGuard");
+  await reportRoleBoundary();
 }
