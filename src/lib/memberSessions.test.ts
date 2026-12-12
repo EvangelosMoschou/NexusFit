@@ -1,11 +1,8 @@
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
-const tempDir = mkdtempSync(path.join(tmpdir(), "nexusfit-member-sessions-"));
-process.env.SQLITE_DATA_DIR = tempDir;
 process.env.SESSION_SECRET = "member-session-test-secret-123456";
+
+import { createTestDatabase, type TestDatabase } from "@/lib/db/postgres/testDatabase";
 
 import { NextRequest } from "next/server";
 import { getRepository } from "@/lib/db";
@@ -21,11 +18,19 @@ import {
   revokeCurrentMemberSession,
 } from "./memberSessions";
 
-afterAll(() => {
-  rmSync(tempDir, { recursive: true, force: true });
+// The tenant the suite works in. Postgres seeds nothing implicitly, so the demo
+// member below is created explicitly rather than assumed from a boot fixture.
+const TENANT = "gym-a";
+
+let store: TestDatabase;
+
+beforeAll(async () => {
+  store = await createTestDatabase();
 });
 
-const TENANT = "default";
+afterAll(async () => {
+  await store.close();
+});
 
 async function demoMember() {
   const member = await getRepository(TENANT).authenticateMember("NX-8492", "1234");
@@ -51,6 +56,8 @@ function requestWithToken(token: string): NextRequest {
 
 describe("server-side member sessions", () => {
   beforeEach(async () => {
+    await store.reset();
+    await store.seedDemoMember(TENANT);
     const member = await demoMember();
     await getRepository(TENANT).revokeAllMemberSessions(member.id, Date.now());
   });

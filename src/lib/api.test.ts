@@ -1,24 +1,35 @@
-import { afterAll, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { NextRequest, NextResponse } from "next/server";
 
-// Isolated data directory so the tenant registry never touches the real data/.
-const tempDir = mkdtempSync(path.join(tmpdir(), "nexusfit-api-"));
-process.env.SQLITE_DATA_DIR = tempDir;
 process.env.ADMIN_PASSWORD = "test-admin-password";
 
+import { createTestDatabase, type TestDatabase } from "@/lib/db/postgres/testDatabase";
 import { adminRoute, jsonError, jsonOk } from "./api";
 import { adminSessionToken } from "./adminAuth";
-import { createTenant } from "./tenants";
-import { DEFAULT_TENANT_ID } from "./sqliteDb";
+import { DEFAULT_TENANT_ID } from "./db/tenant";
+import { createTenant, seedDefaultTenant, warmTenantCache } from "./tenants";
 
-afterAll(() => {
-  rmSync(tempDir, { recursive: true, force: true });
+// The wrappers themselves are pure, but the guards they compose are not:
+// `adminRoute` resolves the tenant through the registry and then verifies the
+// session against it, which reads `tenants` and `staff_sessions`. Under SQLite
+// those came from a temp data directory; here they come from the shared test
+// database, so the isolation case below exercises the real row-level boundary
+// instead of two files that happened to be separate.
+let store: TestDatabase;
+let adminToken: string;
+
+beforeAll(async () => {
+  store = await createTestDatabase();
+  await seedDefaultTenant();
+  // Issued after the tenant exists, because the token is derived from that
+  // tenant's admin password hash and persisted as a staff session row.
+  adminToken = (await adminSessionToken(DEFAULT_TENANT_ID))!;
+  expect(adminToken).toBeTruthy();
 });
 
-const adminToken = adminSessionToken(DEFAULT_TENANT_ID)!;
+afterAll(async () => {
+  await store.close();
+});
 
 // A hand-built Request does not carry a `host` header, so set it (plus the
 // proxy-forwarded variant the resolver also accepts) explicitly.
@@ -57,12 +68,9 @@ describe("adminRoute", () => {
   });
 
   it("wraps handler errors in a 500 envelope with the given message", async () => {
-    const handler = adminRoute(
-      () => {
-        throw new Error("db down");
-      },
-      "Failed to load config"
-    );
+    const handler = adminRoute(() => {
+      throw new Error("db down");
+    }, "Failed to load config");
     const res = await handler(makeRequest(`nexusfit_admin=${adminToken}`));
 
     expect(res.status).toBe(500);
@@ -82,28 +90,41 @@ describe("adminRoute tenant isolation", () => {
   });
 
   it("does not accept one tenant's admin session on another tenant's host", async () => {
+    // A second gym with its own admin password. `gym-a` is seeded by the test
+    // database, but with a placeholder hash and no domains, so it has no admin
+    // password to mint a session from. This one is provisioned the way an
+    // operator would: through `createTenant`, which hashes the password and
+    // registers the domain the request below resolves through.
     expect(
-      createTenant({
-        id: "gym-a",
-        name: "Gym A",
+      await createTenant({
+        id: "gym-a-isolation",
+        name: "Gym A Test",
         domains: ["gym-a.test"],
         adminPassword: "secret-a",
       })
     ).toBe(true);
 
+    // The Host -> tenant map is cached, so await a refresh rather than relying on
+    // the fire-and-forget one `createTenant` starts: otherwise the request below
+    // can race the cache and resolve to the default tenant, which would make the
+    // 200 case pass for the wrong reason.
+    await warmTenantCache();
+
+    const secondTenant = "gym-a-isolation";
     const handler = adminRoute(
       (_req, tenantId) => NextResponse.json({ success: true, tenantId }),
       "boom"
     );
 
-    const gymAToken = adminSessionToken("gym-a")!;
+    const secondToken = (await adminSessionToken(secondTenant))!;
+    expect(secondToken).toBeTruthy();
 
-    // Gym A's own session works on its host...
-    const allowed = await handler(makeRequest(`nexusfit_admin=${gymAToken}`, "gym-a.test"));
+    // The second gym's own session works on its host...
+    const allowed = await handler(makeRequest(`nexusfit_admin=${secondToken}`, "gym-a.test"));
     expect(allowed.status).toBe(200);
-    expect(await allowed.json()).toEqual({ success: true, tenantId: "gym-a" });
+    expect(await allowed.json()).toEqual({ success: true, tenantId: secondTenant });
 
-    // ...but the default tenant's session must not unlock gym-a.
+    // ...but the default tenant's session must not unlock it.
     const crossTenant = await handler(makeRequest(`nexusfit_admin=${adminToken}`, "gym-a.test"));
     expect(crossTenant.status).toBe(401);
   });

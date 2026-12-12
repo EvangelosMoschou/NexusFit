@@ -21,6 +21,11 @@ import {
   DbMemberSession,
   MemberSessionInput,
   StaffAccount,
+  DbStaffSession,
+  DbMemberAvatar,
+  MemberAvatarMeta,
+  MemberAvatarInput,
+  StaffSessionInput,
   StaffInput,
   StaffUpdate,
   VisitWithMember,
@@ -156,6 +161,30 @@ export interface Repository {
   getUnreadNotificationCount(memberId: string): Promise<number>;
   markMemberNotificationRead(memberId: string, notificationId: string): Promise<boolean>;
   markAllMemberNotificationsRead(memberId: string): Promise<number>;
+
+  // Profile pictures.
+  //
+  // The bytes are already normalised when they arrive here — resizing happens in
+  // `src/lib/images.ts` before this is called, so the repository stores what it is
+  // given and never decodes an image itself. Keeping the transform out of the data
+  // layer is what lets `getMemberAvatarMeta` be cheap: it never touches a blob.
+  setMemberAvatar(input: MemberAvatarInput): Promise<boolean>;
+  /** The stored bytes, for serving the picture itself. */
+  getMemberAvatar(memberId: string): Promise<DbMemberAvatar | null>;
+  /** Dimensions and size only — safe to call while listing members. */
+  getMemberAvatarMeta(memberId: string): Promise<MemberAvatarMeta | null>;
+  deleteMemberAvatar(memberId: string): Promise<boolean>;
+
+  // Server-side staff/admin/trainer sessions.
+  //
+  // These used to live in `db/staffSessions.ts` and reach around the seam by
+  // opening a SQLite handle directly. They belong here: a session is checked on
+  // every admin request, and a cookie that survives a logout is exactly the kind
+  // of defect the isolation work exists to prevent.
+  createStaffSession(input: StaffSessionInput): Promise<boolean>;
+  getStaffSessionRow(id: string): Promise<DbStaffSession | null>;
+  revokeStaffSession(id: string, revokedAt: number): Promise<boolean>;
+  revokeAllStaffSessions(actorKey: string, revokedAt: number): Promise<number>;
 
   // Staff accounts (admins/trainers)
   listStaff(): Promise<StaffAccount[]>;

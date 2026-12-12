@@ -1,18 +1,26 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { NextRequest } from "next/server";
 
-const tempDir = mkdtempSync(path.join(tmpdir(), "nexusfit-ai-chat-route-"));
-process.env.SQLITE_DATA_DIR = tempDir;
 process.env.SESSION_SECRET = "test-session-secret-for-ai-chat-route-1234";
 
+import { createTestDatabase, type TestDatabase } from "@/lib/db/postgres/testDatabase";
 import { POST } from "./route";
 import { MEMBER_COOKIE } from "@/lib/cookies";
+import { getRepository } from "@/lib/db";
+import { DEFAULT_TENANT_ID } from "@/lib/db/tenant";
 import { createMemberSession } from "@/lib/memberSessions";
-import { getMemberByCredentials, upsertMemberAdmin } from "@/lib/sqliteDb";
+import { seedDefaultTenant } from "@/lib/tenants";
 
+// The route resolves its tenant from the Host header, and this suite's requests
+// use `localhost`, which resolves to the default tenant.
+//
+// Under SQLite that tenant existed implicitly: pointing `SQLITE_DATA_DIR` at a
+// temp directory produced a boot-seeded database with a demo member. Postgres
+// seeds nothing, so the tenant and the two accounts below are created through
+// the real repository before the routes are driven.
+const TENANT = DEFAULT_TENANT_ID;
+
+let store: TestDatabase;
 let aiCookie = "";
 let stdCookie = "";
 
@@ -20,7 +28,7 @@ async function makeSignedCookie(memberId: string): Promise<string> {
   const req = new NextRequest("http://localhost/api/auth/member", {
     headers: { host: "localhost" },
   });
-  const token = await createMemberSession("default", memberId, req);
+  const token = await createMemberSession(TENANT, memberId, req);
   if (!token) throw new Error("Failed to create member session for test");
   return `${MEMBER_COOKIE}=${token}`;
 }
@@ -40,34 +48,53 @@ function chatRequest(body: unknown, cookie?: string, ip = "198.51.100.10"): Next
 }
 
 beforeAll(async () => {
+  store = await createTestDatabase();
+  // The default tenant a single-gym deployment gets on boot. `saveMember` needs
+  // it because `members.tenant_id` is a foreign key.
+  await seedDefaultTenant();
+
   const futureExpiry = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const repo = getRepository(TENANT);
 
-  await upsertMemberAdmin({
-    memberCode: "NX-CHAT-AI",
-    fullName: "AI Chat Member",
-    email: "chat-ai@example.com",
-    pinCode: "1234",
-    tierName: "Πλήρης Πρόσβαση & Ψηφιακός Βοηθός",
-    hasAIAccess: true,
-    subscriptionStatus: "active",
-    expiresAt: futureExpiry,
-  });
+  // Explicit ids: `saveMember` would otherwise derive one from the clock, and two
+  // accounts created in the same millisecond would collide.
+  expect(
+    await repo.saveMember({
+      id: "mem-chat-ai",
+      memberCode: "NX-CHAT-AI",
+      fullName: "AI Chat Member",
+      email: "chat-ai@example.com",
+      pinCode: "1234",
+      tierName: "Πλήρης Πρόσβαση & Ψηφιακός Βοηθός",
+      hasAIAccess: true,
+      subscriptionStatus: "active",
+      expiresAt: futureExpiry,
+    })
+  ).toBe(true);
 
-  await upsertMemberAdmin({
-    memberCode: "NX-CHAT-STD",
-    fullName: "Standard Chat Member",
-    email: "chat-std@example.com",
-    pinCode: "1234",
-    tierName: "Βασικό Πακέτο",
-    hasAIAccess: false,
-    subscriptionStatus: "active",
-    expiresAt: futureExpiry,
-  });
+  expect(
+    await repo.saveMember({
+      id: "mem-chat-std",
+      memberCode: "NX-CHAT-STD",
+      fullName: "Standard Chat Member",
+      email: "chat-std@example.com",
+      pinCode: "1234",
+      tierName: "Βασικό Πακέτο",
+      hasAIAccess: false,
+      subscriptionStatus: "active",
+      expiresAt: futureExpiry,
+    })
+  ).toBe(true);
 
-  const aiMember = (await getMemberByCredentials("NX-CHAT-AI", "1234"))!;
-  const stdMember = (await getMemberByCredentials("NX-CHAT-STD", "1234"))!;
-  aiCookie = await makeSignedCookie(aiMember.id);
-  stdCookie = await makeSignedCookie(stdMember.id);
+  // The same lookup the old `getMemberByCredentials` did: a real PIN verification
+  // against the stored scrypt hash, not a fixture read.
+  const aiMember = await repo.authenticateMember("NX-CHAT-AI", "1234");
+  const stdMember = await repo.authenticateMember("NX-CHAT-STD", "1234");
+  expect(aiMember).not.toBeNull();
+  expect(stdMember).not.toBeNull();
+
+  aiCookie = await makeSignedCookie(aiMember!.id);
+  stdCookie = await makeSignedCookie(stdMember!.id);
 });
 
 afterEach(() => {
@@ -75,8 +102,8 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-afterAll(() => {
-  rmSync(tempDir, { recursive: true, force: true });
+afterAll(async () => {
+  await store.close();
 });
 
 describe("POST /api/ai-agent/chat", () => {
@@ -94,9 +121,7 @@ describe("POST /api/ai-agent/chat", () => {
     const emptyRes = await POST(chatRequest({ query: "   " }, aiCookie, "198.51.100.12"));
     expect(emptyRes.status).toBe(400);
 
-    const longRes = await POST(
-      chatRequest({ query: "a".repeat(1001) }, aiCookie, "198.51.100.13")
-    );
+    const longRes = await POST(chatRequest({ query: "a".repeat(1001) }, aiCookie, "198.51.100.13"));
     expect(longRes.status).toBe(400);
   });
 
@@ -114,13 +139,14 @@ describe("POST /api/ai-agent/chat", () => {
 
   it("calls Gemini with x-goog-api-key header (never query string) and sanitized history", async () => {
     vi.stubEnv("GEMINI_API_KEY", "fake-gemini-key-for-test");
-    const fetchSpy = vi.fn(async () =>
-      new Response(
-        JSON.stringify({
-          candidates: [{ content: { parts: [{ text: "Δοκίμασε πιέσεις με αλτήρες." }] } }],
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
-      )
+    const fetchSpy = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: "Δοκίμασε πιέσεις με αλτήρες." }] } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
     );
     vi.stubGlobal("fetch", fetchSpy);
 
@@ -162,7 +188,9 @@ describe("POST /api/ai-agent/chat", () => {
     vi.stubEnv("GEMINI_API_KEY", "");
     let lastRes: Response | null = null;
     for (let i = 0; i < 20; i++) {
-      lastRes = await POST(chatRequest({ query: "Γρήγορη συμβουλή" }, aiCookie, `198.51.100.${50 + i}`));
+      lastRes = await POST(
+        chatRequest({ query: "Γρήγορη συμβουλή" }, aiCookie, `198.51.100.${50 + i}`)
+      );
       if (lastRes.status === 429) break;
     }
     expect(lastRes?.status).toBe(429);

@@ -1,7 +1,6 @@
 import type { NextRequest } from "next/server";
 import { STAFF_COOKIE, buildSessionCookie } from "@/lib/cookies";
 import { getRepository } from "@/lib/db";
-import { createStaffSession, getStaffSessionRow, revokeStaffSession } from "@/lib/db/staffSessions";
 import type { DbStaffAccount, StaffRole } from "@/lib/db/types";
 import { DUMMY_SCRYPT_HASH, verifyPin } from "@/lib/passwordHash";
 import {
@@ -50,7 +49,7 @@ export async function getStaffSession(
   const details = verifyStaffSessionDetails(cookie, tenantId, account.id, account.password_hash);
   if (!details) return null;
 
-  const sessionRow = getStaffSessionRow(hashSessionId(details.sessionId), tenantId);
+  const sessionRow = await getRepository(tenantId).getStaffSessionRow(hashSessionId(details.sessionId));
   if (
     !sessionRow ||
     sessionRow.revoked_at !== null ||
@@ -83,18 +82,20 @@ export async function authenticateStaff(
   return account;
 }
 
-export function buildStaffSessionCookie(tenantId: string, account: DbStaffAccount): string | null {
+export async function buildStaffSessionCookie(
+  tenantId: string,
+  account: DbStaffAccount
+): Promise<string | null> {
   const issued = issueStaffSession(tenantId, account.id, account.password_hash);
   if (!issued) return null;
 
-  const persisted = createStaffSession(
+  const persisted = await getRepository(tenantId).createStaffSession(
     {
       id: hashSessionId(issued.sessionId),
       actorKey: `staff:${account.id}`,
       role: account.role,
       expiresAt: issued.expiresAt,
-    },
-    tenantId
+    }
   );
   if (!persisted) return null;
 
@@ -115,7 +116,7 @@ export async function revokeStaffSessionCookie(
   const details = verifyStaffSessionDetails(cookie, tenantId, account.id, account.password_hash);
   if (!details) return false;
 
-  return revokeStaffSession(hashSessionId(details.sessionId), Date.now(), tenantId);
+  return getRepository(tenantId).revokeStaffSession(hashSessionId(details.sessionId), Date.now());
 }
 
 export function hasSessionPermission(session: StaffSession, permission: StaffPermission): boolean {

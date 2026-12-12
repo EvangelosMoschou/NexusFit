@@ -12,7 +12,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ success: false, error: "Not authenticated" }, { status: 401 });
   }
   const memberId = session.memberId;
-  const tenantAccessKeyHash = getTenant(tenantId)?.accessKeyHash;
+  const tenantAccessKeyHash = (await getTenant(tenantId))?.accessKeyHash;
 
   if (!accessControlConfigured(tenantAccessKeyHash)) {
     return NextResponse.json(

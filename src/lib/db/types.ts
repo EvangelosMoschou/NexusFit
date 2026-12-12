@@ -115,6 +115,36 @@ export interface MemberAccess {
 // Server-side member session. `session_id_hash` is the SHA-256 of the random
 // session id carried inside the signed cookie; the raw id is never stored, so a
 // database leak cannot be replayed as a live session.
+/**
+ * A member's profile picture.
+ *
+ * Stored in its own table rather than on `members`, so listing the roster cannot
+ * accidentally drag N blobs into memory. `data` is only present on the read that
+ * is actually serving an image; the metadata read omits it.
+ */
+export interface DbMemberAvatar {
+  member_id: string;
+  data: Buffer;
+  mime_type: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  updated_at: string | Date;
+}
+
+/** Everything about an avatar except its bytes. */
+export type MemberAvatarMeta = Omit<DbMemberAvatar, "data">;
+
+/** A normalised avatar ready to store. Bytes must already be resized. */
+export interface MemberAvatarInput {
+  memberId: string;
+  data: Buffer;
+  mimeType: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
+}
+
 export interface DbMemberSession {
   session_id_hash: string;
   member_id: string;

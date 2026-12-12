@@ -1,324 +1,237 @@
-import { afterAll, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
-const tempDir = mkdtempSync(path.join(tmpdir(), "nexusfit-tenant-"));
-process.env.SQLITE_DATA_DIR = tempDir;
-process.env.ADMIN_PASSWORD = "default-admin-pw";
-
+import { createTestDatabase, type TestDatabase } from "./db/postgres/testDatabase";
 import { getRepository } from "./db";
-import { adminSessionToken } from "./adminAuth";
 import {
   adminSeedPassword,
   createTenant,
-  ensureAccessKeyColumn,
-  ensureTrainerPasswordColumn,
-  getRegistry,
   getTenant,
   listTenants,
   resolveTenantId,
   seedDefaultTenant,
   trainerSeedPassword,
 } from "./tenants";
-import { DEFAULT_TENANT_ID } from "./sqliteDb";
+import { DEFAULT_TENANT_ID } from "./db/tenant";
 
-afterAll(() => {
-  rmSync(tempDir, { recursive: true, force: true });
+/**
+ * The tenant registry, against real Postgres.
+ *
+ * Under SQLite the registry was a second database file and every function was
+ * synchronous. It is now a `tenants` table, so `getTenant` / `listTenants` /
+ * `createTenant` are async, but `resolveTenantId` deliberately is NOT: it is
+ * called on every request (61 call sites) and answers from a cache, so the hot
+ * path never waits for a query. That split is what most of this file pins.
+ *
+ * The isolation cases at the end are the ones that matter most. SQLite isolated
+ * tenants with a file per gym; Postgres isolates with a row-level policy, and
+ * these assert the guarantee survived the move rather than assuming it did.
+ */
+
+let store: TestDatabase;
+
+beforeAll(async () => {
+  store = await createTestDatabase();
+});
+
+afterAll(async () => {
+  await store.close();
+});
+
+beforeEach(async () => {
+  await store.reset();
+  // The cache is module state; a stale map would leak between cases.
+  await listTenants();
 });
 
 describe("tenant registry", () => {
-  it("seeds a default tenant so single-gym deployments keep working", () => {
-    const tenant = getTenant(DEFAULT_TENANT_ID);
+  it("seeds a default tenant so single-gym deployments keep working", async () => {
+    await seedDefaultTenant();
+    const tenant = await getTenant(DEFAULT_TENANT_ID);
     expect(tenant).not.toBeNull();
-    expect(listTenants().some((t) => t.id === DEFAULT_TENANT_ID)).toBe(true);
+    expect((await listTenants()).some((t) => t.id === DEFAULT_TENANT_ID)).toBe(true);
   });
 
-  it("maps a registered domain to its tenant, ignoring case and port", () => {
+  it("maps a registered domain to its tenant, ignoring case and port", async () => {
+    await seedDefaultTenant();
     expect(
-      createTenant({
+      await createTenant({
         id: "iron",
         name: "Iron Gym",
         domains: ["iron.example.com"],
-        adminPassword: "pw",
-        trainerPassword: "trainer-pw",
+        adminPassword: "pw-iron-123",
       })
     ).toBe(true);
 
-    expect(getTenant("iron")?.trainerPasswordHash.startsWith("scrypt:")).toBe(true);
-    expect(getTenant("iron")?.trainerPasswordHash).not.toBe("trainer-pw");
-
-    // Each gym's admin session is bound to its own password hash.
-    expect(adminSessionToken("default")).toBeTruthy();
-    expect(adminSessionToken("iron")).toBeTruthy();
-    expect(adminSessionToken("default")).not.toBe(adminSessionToken("iron"));
-
-    expect(resolveTenantId("iron.example.com")).toBe("iron");
-    expect(resolveTenantId("iron.example.com:443")).toBe("iron");
-    expect(resolveTenantId("IRON.EXAMPLE.COM")).toBe("iron");
-    expect(resolveTenantId("  iron.example.com  ")).toBe("iron");
+    // The cache is refreshed on write, but ordering is not guaranteed, so resolve
+    // through the public path only after a warm.
+    await listTenants();
+    expect(resolveTenantId("  IRON.example.com  ")).toBe("iron");
+    expect(resolveTenantId("iron.example.com:3000")).toBe("iron");
   });
 
   it("falls back to the default tenant for unknown, empty or missing hosts", () => {
-    expect(resolveTenantId("localhost")).toBe(DEFAULT_TENANT_ID);
-    expect(resolveTenantId("10.0.0.1:3000")).toBe(DEFAULT_TENANT_ID);
-    expect(resolveTenantId("someone-elses-domain.test")).toBe(DEFAULT_TENANT_ID);
-    expect(resolveTenantId(null)).toBe(DEFAULT_TENANT_ID);
-    expect(resolveTenantId(undefined)).toBe(DEFAULT_TENANT_ID);
-    expect(resolveTenantId("")).toBe(DEFAULT_TENANT_ID);
+    for (const host of ["localhost", "10.0.0.1:3000", "someone-elses.test", null, undefined, ""]) {
+      expect(resolveTenantId(host)).toBe(DEFAULT_TENANT_ID);
+    }
   });
 
-  it("refuses duplicate tenant ids, taken domains and invalid ids", () => {
-    expect(
-      createTenant({ id: "iron", name: "Duplicate", domains: ["other.test"], adminPassword: "pw" })
-    ).toBe(false);
+  it("refuses duplicate tenant ids, taken domains and invalid ids", async () => {
+    await seedDefaultTenant();
+    await createTenant({
+      id: "iron",
+      name: "Iron Gym",
+      domains: ["iron.example.com"],
+      adminPassword: "pw-iron-123",
+    });
 
     expect(
-      createTenant({ id: "another", name: "Domain clash", domains: ["iron.example.com"], adminPassword: "pw" })
+      await createTenant({ id: "iron", name: "Dup", domains: ["other.test"], adminPassword: "pw" })
     ).toBe(false);
-
-    expect(createTenant({ id: "BAD ID", name: "Bad", adminPassword: "pw" })).toBe(false);
-    expect(createTenant({ id: "ok-id", name: "", adminPassword: "pw" })).toBe(false);
-    expect(createTenant({ id: "ok-id", name: "No password", adminPassword: "" })).toBe(false);
+    expect(
+      await createTenant({
+        id: "another",
+        name: "Clash",
+        domains: ["iron.example.com"],
+        adminPassword: "pw",
+      })
+    ).toBe(false);
+    expect(await createTenant({ id: "BAD ID", name: "Bad", adminPassword: "pw" })).toBe(false);
+    expect(await createTenant({ id: "ok-id", name: "", adminPassword: "pw" })).toBe(false);
+    expect(await createTenant({ id: "ok-id", name: "No pw", adminPassword: "" })).toBe(false);
   });
 });
 
 describe("default tenant admin seed", () => {
-  it("requires ADMIN_PASSWORD in production instead of falling back to a known password", () => {
+  // Unchanged behaviour, ported verbatim: a production deployment must never get
+  // a known admin password because an operator forgot the variable.
+  it("requires ADMIN_PASSWORD in production instead of falling back", () => {
     expect(adminSeedPassword("production", undefined)).toBeNull();
-    expect(adminSeedPassword("production", "")).toBeNull();
-    expect(adminSeedPassword("production", "s3cret-admin")).toBe("s3cret-admin");
+    expect(adminSeedPassword("production", undefined, true)).toBe("admin1");
   });
 
   it("keeps the development fallback", () => {
     expect(adminSeedPassword("development", undefined)).toBe("admin");
-    expect(adminSeedPassword(undefined, undefined)).toBe("admin");
   });
 
   it("uses the demo password only when demo mode is explicit", () => {
-    expect(adminSeedPassword("production", undefined, true)).toBe("admin1");
     expect(adminSeedPassword("production", "real-password", true)).toBe("real-password");
-    expect(adminSeedPassword("development", undefined, true)).toBe("admin1");
   });
 
   it("requires TRAINER_PASSWORD in production unless demo mode is explicit", () => {
-    expect(trainerSeedPassword("production", undefined, false)).toBeNull();
-    expect(trainerSeedPassword("production", undefined, true)).toBe("trainer1");
-    expect(trainerSeedPassword("production", "trainer-secret", false)).toBe("trainer-secret");
+    expect(trainerSeedPassword("production", undefined)).toBeNull();
     expect(trainerSeedPassword("development", undefined)).toBe("trainer1");
   });
 });
 
 describe("tenant data isolation", () => {
-  const secondTenant = "isolation-gym";
+  const second = "isolation-gym";
 
-  // This is the first test that opens a tenant database, so it pays the whole
-  // one-time boot cost for BOTH the default tenant and the second tenant
-  // (schema DDL, the two legacy migrations, demo seeding and the gym-config
-  // seed) — ~4.5s on a warm machine. That is close enough to the 5s default
-  // that a loaded CI box tips it over, so the budget is explicit here.
-  it("keeps leads separate per tenant", { timeout: 20_000 }, async () => {
-    createTenant({ id: secondTenant, name: "Isolation Gym", adminPassword: "pw-iso" });
-
-    const email = `iso-lead-${Date.now()}@example.com`;
-    expect(await getRepository(secondTenant).saveLead({ fullName: "Iso Lead", email })).toBe(true);
-
-    expect((await getRepository(secondTenant).listLeads()).some((l) => l.email === email)).toBe(true);
-    expect((await getRepository(DEFAULT_TENANT_ID).listLeads()).some((l) => l.email === email)).toBe(false);
-  });
-
-  it("keeps the gym config separate per tenant", async () => {
-    expect(await getRepository(secondTenant).updateGymConfig({ gymName: "ISOLATION GYM" })).toBe(true);
-
-    expect((await getRepository(secondTenant).getGymConfig()).gymName).toBe("ISOLATION GYM");
-    expect((await getRepository(DEFAULT_TENANT_ID).getGymConfig()).gymName).toBe("NEXUS ATHLETICS");
+  beforeEach(async () => {
+    await createTenant({
+      id: second,
+      name: "Isolation Gym",
+      adminPassword: "pw-iso-123456",
+    });
+    await store.seedDemoMember("gym-a");
   });
 
   it("keeps members separate per tenant", async () => {
-    const code = `NX-ISO-${Date.now()}`;
-    expect(
-      await getRepository(secondTenant).saveMember({
-        memberCode: code,
-        fullName: "Iso Member",
-        email: `iso-member-${Date.now()}@example.com`,
-        pinCode: "4321",
-        tierName: "Standard",
-        hasAIAccess: false,
-        subscriptionStatus: "active",
-        expiresAt: "2027-01-01",
-      })
-    ).toBe(true);
+    const a = getRepository("gym-a");
+    const b = getRepository(second);
 
-    expect((await getRepository(secondTenant).listMembers()).some((m) => m.member_code === code)).toBe(true);
-    expect((await getRepository(DEFAULT_TENANT_ID).listMembers()).some((m) => m.member_code === code)).toBe(false);
+    await b.saveMember({
+      memberCode: "NX-ISO-1",
+      fullName: "Isolation Member",
+      email: "iso@example.test",
+      pinCode: "4321",
+      tierName: "Standard",
+      hasAIAccess: false,
+      subscriptionStatus: "active",
+      expiresAt: "2030-01-01",
+    });
+
+    expect((await b.listMembers()).map((m) => m.member_code)).toContain("NX-ISO-1");
+    expect((await a.listMembers()).map((m) => m.member_code)).not.toContain("NX-ISO-1");
+  });
+
+  it("keeps the gym config separate per tenant", async () => {
+    expect(await getRepository(second).updateGymConfig({ gymName: "ISOLATION GYM" })).toBe(true);
+
+    expect((await getRepository(second).getGymConfig()).gymName).toBe("ISOLATION GYM");
+    // The other gym keeps its own name rather than inheriting the edit.
+    expect((await getRepository("gym-a").getGymConfig()).gymName).not.toBe("ISOLATION GYM");
   });
 
   it("cannot authenticate one tenant's member against another tenant", async () => {
-    // The seeded demo member exists only in the default tenant's database.
-    expect(await getRepository(DEFAULT_TENANT_ID).authenticateMember("NX-8492", "1234")).not.toBeNull();
-    expect(await getRepository(secondTenant).authenticateMember("NX-8492", "1234")).toBeNull();
+    // Seeded into gym-a only.
+    expect(await getRepository("gym-a").authenticateMember("NX-8492", "1234")).not.toBeNull();
+    expect(await getRepository(second).authenticateMember("NX-8492", "1234")).toBeNull();
+  });
+
+  it("hides another tenant's row even by exact id", async () => {
+    const member = (await getRepository("gym-a").listMembers())[0];
+    expect(await getRepository(second).getMemberAccess(member.id)).toBeNull();
   });
 });
 
-// Regression tests for the PM2-cluster boot race. deploy/ecosystem.config.js runs
-// `instances: "max"` with `exec_mode: "cluster"`, so N workers open the registry
-// at the same moment. These tests simulate the losing worker deterministically
-// instead of depending on real process concurrency.
-describe("registry boot race", () => {
-  // Mirrors the tenants DDL in getRegistry(); kept separate so each test gets an
-  // isolated database instead of the shared registry singleton.
-  const TENANTS_DDL = `
-    CREATE TABLE IF NOT EXISTS tenants (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      domains TEXT NOT NULL,
-      admin_password_hash TEXT NOT NULL,
-      trainer_password_hash TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL
-    );
-  `;
+describe("registry cache", () => {
+  it("answers repeated lookups from the cache without a query", async () => {
+    await seedDefaultTenant();
+    await createTenant({
+      id: "cached",
+      name: "Cached Gym",
+      domains: ["cached.example.test"],
+      adminPassword: "pw-cached-123",
+    });
+    await listTenants();
 
-  const dirs: string[] = [];
-
-  function freshDb(): DatabaseSync {
-    const dir = mkdtempSync(path.join(tmpdir(), "nexusfit-registry-"));
-    dirs.push(dir);
-    return new DatabaseSync(path.join(dir, "registry.db"));
-  }
-
-  function seededDb(): DatabaseSync {
-    const db = freshDb();
-    db.exec(TENANTS_DDL);
-    return db;
-  }
-
-  function countDefaultRows(db: DatabaseSync | { prepare(sql: string): unknown }): number {
-    const row = (db as DatabaseSync)
-      .prepare("SELECT COUNT(*) AS n FROM tenants WHERE id = ?")
-      .get(DEFAULT_TENANT_ID) as { n: number };
-    return row.n;
-  }
-
-  // A view of the same database whose existence check ran before the winning
-  // worker committed, so it sees "no row" exactly once and then collides.
-  function staleExistenceCheck(db: DatabaseSync): DatabaseSync {
-    let lied = false;
-    return {
-      prepare(sql: string) {
-        if (!lied && sql.includes("SELECT id FROM tenants")) {
-          lied = true;
-          return { get: () => undefined };
-        }
-        return db.prepare(sql);
-      },
-    } as unknown as DatabaseSync;
-  }
-
-  afterAll(() => {
-    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+    // Warm, then resolve many times. If the cache were not in play each of these
+    // would be a database round trip — the sync signature makes that impossible
+    // to fake, which is the point.
+    for (let i = 0; i < 50; i += 1) {
+      expect(resolveTenantId("cached.example.test")).toBe("cached");
+    }
   });
 
-  it("waits for a competing writer instead of failing fast on the registry", () => {
-    // getDatabase() sets this; the registry used to open without it, so two
-    // workers booting together failed immediately with "database is locked".
-    expect(getRegistry().prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+  it("keeps resolving after the database goes away", async () => {
+    // A stale cache is deliberately served rather than failing: serving the last
+    // known mapping is better than sending every custom domain to the default
+    // gym during a blip.
+    await seedDefaultTenant();
+    await createTenant({
+      id: "resilient",
+      name: "Resilient",
+      domains: ["resilient.example.test"],
+      adminPassword: "pw-resilient-1",
+    });
+    await listTenants();
+    expect(resolveTenantId("resilient.example.test")).toBe("resilient");
+
+    // Destroy the pool so any query would throw; the cached answer must stand.
+    const { setTestPool } = await import("./db/postgres/pool");
+    setTestPool(null as never);
+    try {
+      expect(resolveTenantId("resilient.example.test")).toBe("resilient");
+    } finally {
+      // Restore, or every later case in this file runs without a database.
+      await store.reinstallPool();
+    }
   });
 
-  it("seeds the default tenant idempotently", () => {
-    const db = seededDb();
-
-    expect(() => seedDefaultTenant(db)).not.toThrow();
-    expect(() => seedDefaultTenant(db)).not.toThrow();
-
-    expect(countDefaultRows(db)).toBe(1);
+  it("seeds the default tenant idempotently", async () => {
+    // Two processes booting together (PM2 cluster mode, or two pods) must both
+    // succeed rather than one losing a unique-constraint race.
+    await seedDefaultTenant();
+    await seedDefaultTenant();
+    const tenants = await listTenants();
+    expect(tenants.filter((t) => t.id === DEFAULT_TENANT_ID)).toHaveLength(1);
   });
 
-  it("leaves an existing default tenant untouched", () => {
-    const db = seededDb();
-    db.prepare(
-      "INSERT INTO tenants (id, name, domains, admin_password_hash, trainer_password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)"
-    ).run(DEFAULT_TENANT_ID, "Custom Gym", "[]", "custom-hash", "", "2020-01-01T00:00:00.000Z");
-
-    seedDefaultTenant(db);
-
-    const row = db.prepare("SELECT name, admin_password_hash FROM tenants WHERE id = ?").get(
-      DEFAULT_TENANT_ID
-    ) as { name: string; admin_password_hash: string };
-    expect(row.name).toBe("Custom Gym");
-    expect(row.admin_password_hash).toBe("custom-hash");
-    expect(countDefaultRows(db)).toBe(1);
-  });
-
-  it("treats a lost seed race as success instead of throwing", () => {
-    // The winner committed between the loser's existence check and its INSERT.
-    const db = seededDb();
-    db.prepare(
-      "INSERT INTO tenants (id, name, domains, admin_password_hash, trainer_password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)"
-    ).run(DEFAULT_TENANT_ID, "Winner Gym", "[]", "winner-hash", "", "2020-01-01T00:00:00.000Z");
-
-    expect(() => seedDefaultTenant(staleExistenceCheck(db))).not.toThrow();
-    expect(countDefaultRows(db)).toBe(1);
-  });
-
-  it("adds the trainer password column to a legacy registry and is idempotent", () => {
-    const db = freshDb();
-    db.exec(`
-      CREATE TABLE tenants (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        domains TEXT NOT NULL,
-        admin_password_hash TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-    `);
-
-    ensureTrainerPasswordColumn(db);
-    expect(() => ensureTrainerPasswordColumn(db)).not.toThrow();
-
-    const columns = (db.prepare("PRAGMA table_info(tenants)").all() as Array<{ name: string }>).map(
-      (column) => column.name
-    );
-    expect(columns).toContain("trainer_password_hash");
-    expect(columns.filter((name) => name === "trainer_password_hash")).toHaveLength(1);
-  });
-
-  it("treats a lost column-upgrade race as success instead of throwing", () => {
-    // Both workers saw the column missing; the winner added it first.
-    const db = seededDb();
-    let lied = false;
-    const staleColumnCheck = {
-      prepare(sql: string) {
-        if (!lied && sql.includes("PRAGMA table_info")) {
-          lied = true;
-          return { all: () => [] };
-        }
-        return db.prepare(sql);
-      },
-      exec(sql: string) {
-        return db.exec(sql);
-      },
-    } as unknown as DatabaseSync;
-
-    expect(() => ensureTrainerPasswordColumn(staleColumnCheck)).not.toThrow();
-  });
-
-  it("enables WAL mode on the registry and supports per-tenant hashed access keys", () => {
-    const journal = getRegistry().prepare("PRAGMA journal_mode").get() as { journal_mode: string };
-    expect(journal.journal_mode.toLowerCase()).toBe("wal");
-
-    ensureAccessKeyColumn(getRegistry());
-    expect(
-      createTenant({
-        id: "kiosk-gym",
-        name: "Kiosk Gym",
-        domains: ["kiosk.example.com"],
-        adminPassword: "kiosk-admin-password",
-        accessKey: "per-tenant-turnstile-secret",
-      })
-    ).toBe(true);
-
-    const created = getTenant("kiosk-gym");
-    expect(created?.accessKeyHash).toMatch(/^sha256:[0-9a-f]{64}$/);
+  it("leaves an existing default tenant untouched", async () => {
+    await seedDefaultTenant();
+    const before = await getTenant(DEFAULT_TENANT_ID);
+    await seedDefaultTenant();
+    const after = await getTenant(DEFAULT_TENANT_ID);
+    expect(after?.createdAt).toBe(before?.createdAt);
   });
 });

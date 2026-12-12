@@ -14,7 +14,7 @@ import { isQuickReentry, trackAccessEvent } from "@/lib/accessEvents";
 
 export async function POST(req: NextRequest) {
   const tenantId = resolveTenantIdFromHeaders(req.headers);
-  const tenantAccessKeyHash = getTenant(tenantId)?.accessKeyHash;
+  const tenantAccessKeyHash = (await getTenant(tenantId))?.accessKeyHash;
 
   if (!accessControlConfigured(tenantAccessKeyHash)) {
     return NextResponse.json(

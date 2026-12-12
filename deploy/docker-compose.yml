@@ -1,19 +1,207 @@
+# ==============================================================================
+# NexusFit production stack: Caddy -> app -> Postgres, plus a pg_dump sidecar
+# and the GDPR retention cron.
+#
+# TWO DATABASE ROLES, AND THEY ARE NOT INTERCHANGEABLE
+#
+#   DATABASE_URL            the APPLICATION's DSN. Must be the `nexusfit_app`
+#                           role: NOSUPERUSER, DML only, no DDL. A superuser
+#                           bypasses Row Level Security unconditionally, so
+#                           connecting as one would silently serve every gym
+#                           every other gym's rows (see
+#                           src/lib/db/postgres/migrations/002_rls.sql and
+#                           003_roles.sql). This is a security requirement, not
+#                           a preference.
+#
+#   MIGRATION_DATABASE_URL  the PRIVILEGED DSN: the database owner (POSTGRES_USER),
+#                           used only by the one-shot `migrate` service and by
+#                           `db_backup`, because `nexusfit_app` cannot run DDL and
+#                           cannot read past RLS. It is never given to the app.
+#
+# STARTUP ORDER IS THE MIGRATION STRATEGY
+#
+#   postgres (healthy) -> migrate (runs to completion) -> nexusfit_app
+#
+# Migrations are NOT a boot hook. Applying DDL while the app starts only works if
+# exactly one process boots at a time, which is false here: several replicas can
+# start together, and `CREATE TABLE IF NOT EXISTS` plus an `ALTER` is a race this
+# project has already been bitten by. `migrate` is a single writer that the app
+# waits for, so a failed migration stops the deploy instead of half-serving it.
+#
+# NOTE: this file has not been run against a real Docker daemon. See
+# DEPLOYMENT_GUIDE.md ("What is verified") for exactly what that means.
+# ==============================================================================
+
+# Build shared by `migrate` and `nexusfit_app`: one Dockerfile, one image, two
+# commands. Both services declare the same build so Compose builds once and the
+# `image:` tag below is not overwritten by a second, differently-argumented build.
+x-app-build: &app-build
+  context: ..
+  dockerfile: deploy/Dockerfile
+  # `target` is NOT optional. The Dockerfile also defines a `backup` stage built
+  # from postgres:17-alpine, and a stage that appears later is the default target.
+  # Without this, Compose silently built the BACKUP image and tagged it
+  # `nexusfit-app`, so the migrate service ran `node deploy/migrate.mjs` inside a
+  # container that has no /app at all and died with MODULE_NOT_FOUND. Verified by
+  # running it.
+  target: runner
+  args:
+    NEXT_PUBLIC_THEME_PREVIEW: "${NEXT_PUBLIC_THEME_PREVIEW:-0}"
+    NEXT_PUBLIC_SITE_URL: "${NEXT_PUBLIC_SITE_URL:-}"
+
+x-logging: &app-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-sidecar-logging: &sidecar-logging
+  driver: json-file
+  options:
+    max-size: "5m"
+    max-file: "2"
+
 services:
+  # ---------------------------------------------------------------------------
+  # Postgres. Internal only: no `ports:` block on purpose, so the database is
+  # reachable over the compose network and not from the internet. Publishing
+  # 5432 would put a password-only service on the public internet; if you need
+  # external access for a psql client, tunnel it over SSH instead.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:17-alpine
+    container_name: nexusfit_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:?POSTGRES_DB is required (e.g. nexusfit)}"
+      # The owner/superuser role. Migrations and pg_dump connect as this role.
+      POSTGRES_USER: "${POSTGRES_USER:?POSTGRES_USER is required (the owner role, e.g. nexusfit_owner)}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (openssl rand -hex 24)}"
+      # Consumed only by deploy/postgres/init-app-role.sh, which sets the
+      # password of the `nexusfit_app` role on first initialisation. The role's
+      # NAME is fixed in the schema (003_roles.sql and SET LOCAL ROLE in
+      # src/lib/db/postgres/client.ts), so it is not configurable here.
+      POSTGRES_APP_PASSWORD: "${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is required (the app role's password)}"
+    # Postgres' defaults assume a dedicated server: shared_buffers alone would
+    # claim 25% of whatever it thinks the machine has. On a 4 GB box shared with
+    # the app that is the wrong guess, so both the cache and the container are
+    # bounded here. `max_connections` is left at its default; the app pool cap
+    # (DATABASE_POOL_MAX, 10) is what keeps connections sane.
+    mem_limit: "${POSTGRES_MEM_LIMIT:-1g}"
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-256MB}
+      - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE:-768MB}
+      - -c
+      - work_mem=8MB
+    volumes:
+      - nexusfit_pgdata:/var/lib/postgresql/data
+      # Runs once, only when the data volume is empty. Creates `nexusfit_app`
+      # with LOGIN and the password above; 003_roles.sql then asserts it stays
+      # NOSUPERUSER and grants DML. See the header of that script.
+      - ./postgres/init-app-role.sh:/docker-entrypoint-initdb.d/10-app-role.sh:ro
+    healthcheck:
+      # `pg_isready` answers "is the server accepting connections", which is the
+      # condition `migrate` and the app need. The `$$` escapes Compose's own
+      # interpolation so the variables are read inside the container.
+      test: ["CMD-SHELL", 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    # A fast shutdown is not always fast on a busy database; the default 10s can
+    # cut it short. Postgres recovers from that, but clean beats recovered.
+    stop_grace_period: 60s
+    logging: *app-logging
+
+  # ---------------------------------------------------------------------------
+  # One-shot migration runner. Same image as the app, different command.
+  # `restart: "no"` is deliberate: this container must run once and exit 0, and
+  # the app depends on exactly that. Re-running is safe — the runner skips
+  # versions already recorded in schema_migrations — so a second
+  # `docker compose up` simply reports "database is up to date".
+  #
+  # `deploy/migrate.mjs` wraps `scripts/migrate.mjs` and guards against the one
+  # mistake that is easy to make and hard to see: exchanging the two DSNs. It
+  # refuses a DSN naming the application role (which has no DDL) or an unexpected
+  # superuser, and cross-checks the DSN's role, database and password against the
+  # POSTGRES_* values.
+  #
+  # Inspect or dry-run it with:
+  #   docker compose --env-file deploy/.env -f deploy/docker-compose.yml \
+  #     run --rm migrate node deploy/migrate.mjs --status
+  # ---------------------------------------------------------------------------
+  migrate:
+    build: *app-build
+    image: nexusfit-app:latest
+    container_name: nexusfit_migrate
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      # The PRIVILEGED DSN. deploy/migrate.mjs reads MIGRATION_DATABASE_URL and
+      # refuses a DSN that names the application role — this is what keeps the
+      # two roles from being swapped by accident in a .env file.
+      MIGRATION_DATABASE_URL: "${MIGRATION_DATABASE_URL:?MIGRATION_DATABASE_URL is required (privileged DSN, e.g. postgres://nexusfit_owner:...@postgres:5432/nexusfit)}"
+      # POSTGRES_USER is a superuser in this stack, which is correct for
+      # migrations and fatal for the app. The flag makes that intentional rather
+      # than surprising.
+      ALLOW_MIGRATE_AS_SUPERUSER: "${ALLOW_MIGRATE_AS_SUPERUSER:-1}"
+      # Needed to seed the default tenant, which every table's foreign key
+      # requires. Without a tenant row the database accepts no writes at all, so
+      # this is part of bringing a deployment up rather than an optional extra.
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?ADMIN_PASSWORD is required}"
+      TRAINER_PASSWORD: "${TRAINER_PASSWORD:-}"
+    command: ["node", "deploy/migrate.mjs"]
+    logging: *app-logging
+
+  # ---------------------------------------------------------------------------
+  # The application. Connects as `nexusfit_app` only, and owns no local state:
+  # every byte it persists goes to Postgres, so there is no data volume here
+  # (the SQLite one held database files and is gone).
+  # ---------------------------------------------------------------------------
   nexusfit_app:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-      args:
-        NEXT_PUBLIC_THEME_PREVIEW: "${NEXT_PUBLIC_THEME_PREVIEW:-0}"
-        NEXT_PUBLIC_SITE_URL: "${NEXT_PUBLIC_SITE_URL:-}"
+    build: *app-build
+    image: nexusfit-app:latest
     container_name: nexusfit_gym_site
     restart: unless-stopped
     ports:
       - "127.0.0.1:3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      # The ordering guarantee: no app process starts until the migrations have
+      # exited 0. A failed or still-running migration keeps the app down, which
+      # is the correct failure mode for a half-migrated database.
+      migrate:
+        condition: service_completed_successfully
+    # A hard ceiling below the box's capacity. The heap cap below makes V8 collect
+    # rather than grow; this bounds the whole container (RSS, buffers, native) so a
+    # leak fails one service instead of taking Postgres down with it. Sized for a
+    # 4 GB VPS sharing the machine with Postgres and Caddy.
+    mem_limit: "${APP_MEM_LIMIT:-768m}"
     environment:
       NODE_ENV: production
       PORT: "3000"
-      SQLITE_DATA_DIR: /app/data
+      # V8 sizes its heap from the HOST's RAM, not the container's limit: it
+      # reported 4192 MiB on a 29 GB machine and would report 2144 MiB on a 4 GB
+      # VPS. Unbounded, an allocation spike grows past everything else before the
+      # kernel intervenes. Measured 43 MiB idle and 97 MiB after 400 requests, so
+      # 512 MiB is generous while still failing this process rather than the host.
+      # Deliberately below mem_limit, so V8 collects instead of being OOM-killed
+      # mid-request.
+      NODE_OPTIONS: "${NODE_OPTIONS:---max-old-space-size=512}"
+      # The APPLICATION DSN: the non-superuser `nexusfit_app` role. Do not point
+      # this at POSTGRES_USER — that role is a superuser and RLS would be void.
+      DATABASE_URL: "${DATABASE_URL:?DATABASE_URL is required (app DSN as nexusfit_app, e.g. postgres://nexusfit_app:...@postgres:5432/nexusfit)}"
+      # Connection ceiling per process. Postgres allows 100 by default; keep
+      # DATABASE_POOL_MAX x (number of app processes) below that, with room for
+      # the backup and migration clients.
+      DATABASE_POOL_MAX: "${DATABASE_POOL_MAX:-10}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
       GEMINI_MODEL: "${GEMINI_MODEL:-}"
       GYM_TIMEZONE: "${GYM_TIMEZONE:-Europe/Athens}"
@@ -26,20 +214,13 @@ services:
       MEMBER_SESSION_ABSOLUTE_SECONDS: "${MEMBER_SESSION_ABSOLUTE_SECONDS:-}"
       MEMBER_SESSION_TOUCH_SECONDS: "${MEMBER_SESSION_TOUCH_SECONDS:-}"
       MEMBER_SESSION_MAX_ACTIVE: "${MEMBER_SESSION_MAX_ACTIVE:-}"
-    volumes:
-      # Persistent storage for local SQLite database
-      - nexusfit_data:/app/data
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health >/dev/null || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 30s
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+    logging: *app-logging
 
   caddy:
     image: caddy:2-alpine
@@ -57,34 +238,68 @@ services:
     depends_on:
       nexusfit_app:
         condition: service_healthy
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+    logging: *app-logging
 
-  # Consistent snapshots of every SQLite database (registry + all tenants).
+  # ---------------------------------------------------------------------------
+  # Logical backups: `pg_dump -Fc` (custom format: compressed, and restorable
+  # selectively with `pg_restore`), one file per run, pruned by age.
+  #
+  # Built from the same `postgres:17-alpine` base as the server, so the client
+  # tools always match the server major version — a newer server than pg_dump
+  # refuses to dump, and a silently failing backup is the worst outcome here.
+  #
+  # The role it connects as is POSTGRES_USER (the owner), NOT nexusfit_app:
+  # pg_dump runs with `row_security = off`, and a role that neither owns the
+  # tables nor has BYPASSRLS makes the dump fail rather than produce a file with
+  # every row silently filtered out by a tenant policy.
+  # ---------------------------------------------------------------------------
   db_backup:
-    image: node:26-alpine
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: backup
+    image: nexusfit-backup:latest
     container_name: nexusfit_db_backup
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      # Dumping a database whose migrations have not been applied would produce a
+      # valid, complete, and useless archive: on a first deploy the app has not
+      # finished migrating yet, and pg_dump would happily snapshot an empty or
+      # half-built schema. Waiting for the migration to exit 0 costs nothing on a
+      # normal restart (the service is already `Exited (0)`), so ordering it is
+      # strictly better than racing it.
+      migrate:
+        condition: service_completed_successfully
     environment:
-      DATA_DIR: /data
       BACKUP_DIR: /backups
-      BACKUP_RETENTION_DAYS: "14"
+      BACKUP_RETENTION_DAYS: "${BACKUP_RETENTION_DAYS:-14}"
+      # libpq environment: pg_dump reads these itself and inherits PGPASSWORD
+      # from here, so the password never appears on a command line or in a log.
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: "${POSTGRES_DB:?POSTGRES_DB is required}"
+      PGUSER: "${POSTGRES_USER:?POSTGRES_USER is required}"
+      PGPASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}"
     volumes:
-      - nexusfit_data:/data
       - ./backups:/backups
       - ./backup.mjs:/scripts/backup.mjs:ro
     entrypoint: ["/bin/sh", "-c"]
-    command: ["mkdir -p /backups; while true; do node /scripts/backup.mjs || echo 'backup failed'; sleep 86400; done"]
-    logging:
-      driver: json-file
-      options:
-        max-size: "5m"
-        max-file: "2"
+    command:
+      - |
+        while true; do
+          node /scripts/backup.mjs || echo 'backup failed'
+          sleep 86400
+        done
+    logging: *sidecar-logging
 
-  # GDPR data-retention job: deletes lead inquiries older than the policy window
+  # ---------------------------------------------------------------------------
+  # GDPR data-retention job. It calls the app over HTTP, so the move to Postgres
+  # does not change it: the app owns every query and every connection. It only
+  # needs the app to be healthy (the retention route returns 503 when
+  # CRON_SECRET is unset, and 401 when the header does not match).
+  # ---------------------------------------------------------------------------
   retention_cron:
     image: curlimages/curl:8.13.0
     container_name: nexusfit_retention
@@ -95,14 +310,16 @@ services:
     environment:
       CRON_SECRET: "${CRON_SECRET:?CRON_SECRET is required}"
     entrypoint: ["/bin/sh", "-c"]
-    command: ["while true; do curl -fsS -X POST -H \"x-cron-secret: $$CRON_SECRET\" http://nexusfit_app:3000/api/cron/retention && echo \"retention ok\"; sleep 86400; done"]
-    logging:
-      driver: json-file
-      options:
-        max-size: "5m"
-        max-file: "2"
+    command:
+      - |
+        while true; do
+          curl -fsS -X POST -H "x-cron-secret: $$CRON_SECRET" http://nexusfit_app:3000/api/cron/retention && echo "retention ok"
+          sleep 86400
+        done
+    logging: *sidecar-logging
 
 volumes:
-  nexusfit_data:
+  # Every tenant, every member, every plan. Losing this volume is losing the gym.
+  nexusfit_pgdata:
   caddy_data:
   caddy_config:

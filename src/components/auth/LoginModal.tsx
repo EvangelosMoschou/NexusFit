@@ -35,7 +35,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ isOpen, onClose, onSucce
     setError(null);
 
     try {
-      // 1. Try Local SQLite Server Endpoint
+      // 1. Try the server login endpoint (Postgres-backed session).
       const res = await fetch("/api/auth/member", {
         method: "POST",
         headers: { "Content-Type": "application/json" },

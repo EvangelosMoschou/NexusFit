@@ -21,20 +21,32 @@ another gym without touching components.
 
 ## Quick start
 
-Requires **Node.js 26+** (the app uses the built-in `node:sqlite`).
+Requires **Node.js 26+** and a reachable **Postgres** database (`DATABASE_URL`).
+There is no embedded database and no local file to create:
 
 ```bash
 npm ci
-npm run dev            # http://localhost:3000 — demo members are seeded in dev
+npm run db:migrate     # apply the schema; needs a privileged DATABASE_URL
+npm run tenant:create -- default "My Gym" localhost 'a-real-password'
+npm run dev            # http://localhost:3000
 ```
 
-Log in with member code `NX-8492` / PIN `1234`, or open `/admin` with the
-`ADMIN_PASSWORD` you set (dev falls back to `admin`).
+The `tenant:create` step is not optional on a fresh database: migrations create
+the tables, but nothing creates a tenant row, and without one every host resolves
+to `default`, which does not exist, so admin login answers `503`. See
+[Multi-tenancy](#multi-tenancy-many-gyms-one-deployment) for why.
+
+Open `/admin` with the password you passed above. The demo members (`NX-8492` /
+PIN `1234`) are not seeded into a real database — they exist in the test suite and
+in the browser-only demo, and the `DEMO_MODE` seeding path is not currently wired
+into the boot sequence.
 
 ```bash
-npm test               # 200+ unit tests
-npm run check:docs     # docs-vs-code drift
-npm run docker:up      # production stack (needs deploy/.env — see Deployment)
+npm test                   # 881 tests / 64 files; no database server needed
+npm run check:docs         # docs-vs-code drift
+npm run db:migrate:status  # list applied and pending migrations
+npm run test:postgres  # verify the deployment wiring against a real Postgres
+npm run docker:up          # production stack (needs deploy/.env — see Deployment)
 ```
 
 Everything below is the full reference: features, architecture, env vars, API,
@@ -51,7 +63,7 @@ security and deployment.
 - [Project Structure](#project-structure)
 - [Getting Started](#getting-started)
 - [Environment Variables](#environment-variables)
-- [Data Layer (SQLite)](#data-layer-sqlite)
+- [Data Layer (Postgres)](#data-layer-postgres)
 - [API Reference](#api-reference)
 - [The AI Subsystem](#the-ai-subsystem)
 - [White-label Configuration](#white-label-configuration)
@@ -173,16 +185,19 @@ security and deployment.
 | Framework | **Next.js 16.4.6** (App Router, React Server Components, Turbopack, `output: "standalone"`) |
 | UI | **React 19.3**, **TailwindCSS 4.3** (CSS-first `@theme`, no JS config), **lucide-react** icons |
 | Language | **TypeScript 7** compiler (`tsc` is the native port) over the TypeScript 6.0 API package that `typescript-eslint` still requires — see [Toolchain notes](#toolchain-notes) |
-| Database | **`node:sqlite`** (`DatabaseSync`) — Node's built-in SQLite, no external driver |
+| Database | **Postgres** via `pg` — one shared database, tenants separated by Row Level Security |
 | AI | **Google Gemini** (`gemini-2.0-flash-lite`) with a local deterministic fallback |
 | Testing | **Vitest 5** (Node environment) |
 | Demo | **Vite 8** static build with an in-browser mock API (GitHub Pages) |
 | Lint | ESLint 10 + `eslint-config-next` (flat config, `eslint.config.mjs`) |
 | Runtime | **Node.js 26** (Docker image is `node:26-alpine`) |
 
-There are only **four** runtime dependencies (`next`, `react`, `react-dom`,
-`lucide-react`). No ORM, no auth library, no state manager, no CSS-in-JS — the
-whole platform is deliberately dependency-light and self-hostable.
+There are only **six** runtime dependencies (`next`, `react`, `react-dom`,
+`lucide-react`, `qrcode.react`, `pg`). No ORM, no auth library, no state
+manager, no CSS-in-JS — the whole platform is deliberately dependency-light and
+self-hostable. `pg` is the one the Postgres migration added, and it is used
+directly rather than through an ORM, so the SQL in
+`src/lib/db/postgres/` is the whole data layer.
 
 ### Toolchain notes
 
@@ -241,10 +256,12 @@ follow-up described here breaks the build.
                 │
                 ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│  src/lib/sqliteDb.ts  — lazy singleton over node:sqlite             │
-│  Tables: members · workout_plans · lead_inquiries · site_config     │
-│          floor_plan · media · visits · staff_accounts · audit_log   │
-│  File:   data/nexusfit.db   (override dir via SQLITE_DATA_DIR)      │
+│  getRepository(tenantId) → Postgres repository (src/lib/db/)        │
+│  One Repository per tenant, cached in a Map. Every method runs      │
+│  in one transaction starting SET LOCAL ROLE + app.tenant_id.        │
+│  Tables: members · workout_plans · visits · audit_log · media …     │
+│  DB:     Postgres via pg — one shared database; the row policy      │
+│          in 002_rls.sql keeps one gym's rows out of another's.      │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -264,30 +281,28 @@ NexusFit/
 ├── LICENSE                       GNU AGPL-3.0
 ├── NOTICE                        Commercial licensing & trademark notice
 ├── SECURITY.md                   Vulnerability disclosure + response policy
-├── package.json                  Scripts & the four runtime deps
+├── package.json                  Scripts & the six runtime deps
 ├── next.config.ts                Standalone output, security headers, lucide tree-shaking
 ├── src/app/globals.css           Tailwind 4 entry + CSS-variable theme tokens (charcoal / sky-cyan default)
 ├── vitest.config.ts              Node env, "@" → src alias
 ├── eslint.config.mjs             eslint-config-next + jsx-a11y + prettier
 ├── tsconfig.json
 ├── .gitleaks.toml                Secret-scanning rules and allowlists
-├──
-├── data/                         SQLite databases live here (gitignored)
-│   ├── nexusfit.db               Default tenant
-│   └── registry.db               Tenant registry (host → tenant)
 │
 ├── public/
 │   ├── icons/icon.svg
 │   └── .well-known/security.txt  RFC 9116 contact (replace the placeholders)
 │
 ├── deploy/                       Production assets (see Deployment)
-│   ├── Dockerfile                Multi-stage node:26-alpine → standalone runner
-│   ├── docker-compose.yml        app + Caddy TLS + db-backup + retention sidecars
+│   ├── Dockerfile                Multi-stage node:26-alpine → runner + backup target
+│   ├── docker-compose.yml        postgres + migrate + app + Caddy + backup + retention
+│   ├── postgres/init-app-role.sh First-boot creation of the nexusfit_app login
+│   ├── migrate.mjs               One-shot entrypoint: resolves the privileged DSN
 │   ├── Caddyfile                 TLS reverse proxy
 │   ├── ecosystem.config.js       PM2 cluster config
-│   ├── backup.mjs                VACUUM INTO snapshots (runs in the backup sidecar)
+│   ├── backup.mjs                pg_dump -Fc archives (runs in the backup sidecar)
 │   ├── backup-db.sh              Cron alternative for non-Docker hosts
-│   ├── start.sh
+│   ├── start.sh                  Bare-metal setup: migrate, then build, then start
 │   ├── .env.production.example
 │   ├── DEPLOYMENT_GUIDE.md
 │   ├── HETZNER.md                Step-by-step VPS notes
@@ -301,12 +316,15 @@ NexusFit/
 │   │   ├── README.md             Standards map and pre-deploy checklist
 │   │   └── supply-chain.md       Gitleaks · Semgrep · CodeQL · Trivy · SBOM
 │   ├── features/                 Feature design docs
-│   │   └── gym-floor-plan.md     Portable gym floor-plan module: design + plan
+│   │   ├── gym-floor-plan.md     Portable gym floor-plan module: design + plan
+│   │   └── postgres-kubernetes-design.md   The Postgres tenancy design (proposal)
 │   └── 50_RULES_WEBSITE_CHECKLIST.txt  30 anti-patterns + 20 essential features
 │
 ├── scripts/
+│   ├── migrate.mjs               Apply Postgres migrations (npm run db:migrate)
 │   ├── create-tenant.mjs         Tenant provisioning CLI (npm run tenant:create)
 │   ├── set-tenant-password.mjs   Rotate admin/trainer passwords (npm run tenant:password)
+│   ├── check-dependency-overrides.mjs  Guard the npm `overrides` pin (CI step)
 │   └── check-docs-drift.mjs      Docs-vs-code drift check (npm run check:docs)
 │
 ├── site/                         Static interactive demo (Vite → GitHub Pages)
@@ -354,17 +372,16 @@ NexusFit/
     │   └── gym-floor-plan/       Grid floor plan: types · model · render · tests · README
     ├── proxy.ts                  CSRF guard for mutating /api/* requests
     └── types/
-        ├── index.ts              All shared TypeScript types
-        └── sqlite.d.ts           Module declaration for node:sqlite
+        └── index.ts              All shared TypeScript types
 ```
 
 **`src/lib/` at a glance**
 
 | File | Responsibility |
 |---|---|
-| `sqliteDb.ts` | All data access: schema creation, seeding, PIN migration, member/plan/lead/config CRUD, input validation. Each function takes a `tenantId` (defaults to the default tenant). |
-| `db/` | The storage seam: `repository.ts` (async `Repository` interface), `sqliteRepository.ts` (per-tenant SQLite implementation), `index.ts` (`getRepository(tenantId)`), `types.ts`, plus the per-entity query modules (`members`, `staff`, `staffSessions`, `exerciseLogs`, `leads`, `media`, `visits`, `gymConfig`, `floorPlan`, `notifications`, `accessEvents`, `audit`, `memberSessions`, `schema`, `connection`, `tenant`). Swapping to Postgres means one new implementation here. |
-| `tenants.ts` | Tenant registry (`data/registry.db`), host → tenant resolution with caching, tenant creation. |
+| `db/` | The storage seam. `repository.ts` is the async `Repository` interface (76 methods), `types.ts` holds the row/transport types, and `index.ts` is `getRepository(tenantId)` — a per-tenant repository cache. `db/postgres/` is the only implementation: `client.ts` (the tenant-scoped transaction, `SET LOCAL ROLE` + `set_config('app.tenant_id')`, and the driver-boundary normalisers), `pool.ts` (the one shared `pg` pool), `repository.ts` (assembles the whole `Repository` from the per-surface factories), and the factories themselves — `membersPg`, `visitsPg`, `staffPg`, `auditPg`, `leadsPg`, `configPg`, `contentPg`, `floorPlanPg`, `mediaPg`. Each factory returns a `Pick<Repository, …>`, so a method added to the interface and implemented nowhere is a compile error. `db/postgres/migrations/` holds the schema. |
+| `images.ts` | Server-side image normalisation for **profile pictures only**: bounds to 512 px, re-encodes to JPEG, applies EXIF orientation and then strips the metadata — including the GPS coordinates a phone photo carries. Venue gallery photos are deliberately left at full resolution, because they are shown at full width. |
+| `tenants.ts` | Tenant registry (the `tenants` table), host → tenant resolution with a 10-second cache, tenant creation. The read path stays synchronous because it answers from that cache — see [Multi-tenancy](#multi-tenancy-many-gyms-one-deployment). |
 | `subscription.ts` | Subscription/tier gating: active flag plus a date comparison, so an expired plan loses premium features. |
 | `memberNotifications.ts` | Idempotent in-app notification generation (expiry, announcements, schedule) with `dedupe_key` hashing. |
 | `accessEvents.ts` | Duplicate-entry and quick-re-entry anomaly detection for the weekly access alarm. |
@@ -408,44 +425,54 @@ NexusFit/
 
 ## Getting Started
 
-**Requirements:** Node.js **26+** (the project uses the built-in `node:sqlite`, which
-requires Node 26+), npm.
+**Requirements:** Node.js **26+**, npm, and a **Postgres** server you can reach.
+`DATABASE_URL` is mandatory — the app has no embedded database to fall back to.
+Migrations run as a privileged role, so locally you also need either
+`MIGRATION_DATABASE_URL` or a `DATABASE_URL` that names the owner role.
 
 ```bash
 # 1. Install dependencies
 npm install
 
-# 2. (Optional) configure the AI key and admin password
+# 2. (Optional) configure the AI key, the admin password and DATABASE_URL
 cp deploy/.env.production.example .env.local
 
-# 3. Development server
+# 3. Apply the schema (once per database, and before every deploy)
+npm run db:migrate   # or: npm run db:migrate:status to see what is pending
+
+# 4. Development server
 npm run dev          # http://localhost:3000
 
-# 4. Production build
+# 5. Production build
 npm run build && npm run start
 #   or run the standalone server directly:
 npm run serve:prod   # node .next/standalone/server.js
 ```
 
-**Demo credentials** (seeded on first run in an empty database, **only when
-`NODE_ENV !== "production"`** — a real deployment never creates accounts with
-known PINs unless you explicitly set `DEMO_MODE=1` (or `SEED_DEMO_MEMBERS=1`),
-which exists for throwaway demo instances):
+**Demo credentials.** These are the fixtures the tests and the browser demo use:
 
 | Member code | PIN | Tier |
 |---|---|---|
 | `NX-8492` | `1234` | All-Access **+ AI Copilot** |
 | `NX-3109` | `1234` | Standard (no AI access) |
 
-In demo mode, `NX-3109` is also seeded with two recent access anomalies, so
-**Admin → Πρόσβαση** shows a flagged profile and the member list shows a
-**Προσοχή** badge. Demo mode also seeds 8 weeks of historical visits so the
-occupancy forecast chart has data.
+> **They are not seeded into a deployed database in this release.** The SQLite
+> build created them on first boot and the `DEMO_MODE` / `SEED_DEMO_MEMBERS`
+> switches still exist in the seeding code, but nothing currently calls that
+> seeding path at boot (see [Known Gaps](#known-gaps--roadmap)). The gates that
+> *do* still apply are the important ones: `adminSeedPassword()` refuses to fall
+> back to a known password in production, and `verifyPin` still verifies real
+> hashes. On a real deployment you create members from **Admin → Μέλη**, or seed
+> them into the test database with `seedDemoMember()`.
+>
+> The `NX-3109` access-anomaly fixtures and the 8 weeks of seeded historical
+> visits were part of that same SQLite boot seeding and are likewise absent from
+> a deployed Postgres instance.
 
 The admin panel lives at `/admin` and accepts the legacy `ADMIN_PASSWORD` (owner/
 recovery) or a named staff admin account created from **Admin → Προσωπικό**.
-Without `ADMIN_PASSWORD` the default tenant is not seeded and admin login
-returns `503`.
+Admin login answers `503` when the tenant row itself does not exist — see
+[Multi-tenancy](#multi-tenancy-many-gyms-one-deployment).
 
 **npm scripts**
 
@@ -461,6 +488,8 @@ returns `503`.
 | `npm run format` | Prettier write |
 | `npm run format:check` | Prettier check (no writes) |
 | `npm run check:docs` | Verify the docs still match the code (see [Testing](#testing)) |
+| `npm run db:migrate` | Apply pending Postgres migrations (needs a DDL-capable `DATABASE_URL`) |
+| `npm run db:migrate:status` | List applied and pending migrations, change nothing |
 | `npm run audit:prod` | `npm audit --omit=dev --audit-level=high` |
 | `npm run sbom` | Generate a CycloneDX SBOM (`sbom.json`) |
 | `npm run tenant:create -- <id> <name> <domain> <password> [trainerPassword]` | Provision a tenant (see [Multi-tenancy](#multi-tenancy-many-gyms-one-deployment)) |
@@ -469,8 +498,8 @@ returns `503`.
 | `npm run demo:build` | Static demo build into `site/dist` |
 | `npm run demo:preview` | Serve the built demo locally |
 | `npm run docker:build` | Build the application image |
-| `npm run docker:up` | `docker compose up -d --build` (see [Deployment](#deployment)) |
-| `npm run docker:down` | `docker compose down` |
+| `npm run docker:up` | `docker compose up -d --build` (see [Deployment](#deployment)); brings up Postgres and runs the migrations first |
+| `npm run docker:down` | `docker compose down` (the `nexusfit_pgdata` volume survives) |
 
 ---
 
@@ -480,16 +509,17 @@ returns `503`.
 |---|---|---|---|
 | `GEMINI_API_KEY` | No | — | Google AI Studio key. When absent, the AI chat uses the local engine. |
 | `GEMINI_MODEL` | No | `gemini-2.0-flash-lite` | Gemini model id used by `/api/ai-agent/chat`. Validated as a URL path segment; a malformed value falls back to the default instead of failing the request. |
-| `ADMIN_PASSWORD` | For admin | — | Seeds the **default tenant's** admin password in the registry on first run. In production a missing value does **not** fall back to a default: the tenant is not seeded and admin login returns `503`. Development falls back to `admin` for convenience. Additional tenants get their own password via `npm run tenant:create`. |
+| `ADMIN_PASSWORD` | For admin | — | Seeds the **default tenant's** admin password. In production a missing value does **not** fall back to a default: `adminSeedPassword()` returns `null`, the tenant is not seeded, and admin login returns `503`. Development falls back to `admin`. Additional tenants get their own password via `npm run tenant:create`. **Caveat: the seeding function that reads this (`seedDefaultTenant`) is currently called only from tests**, so on a fresh database this variable alone does not create the tenant — run `npm run tenant:create -- default ...` as well. |
 | `SESSION_SECRET` | Production | — | HMAC key used to sign member session cookies. Member login returns `503` in production if unset or shorter than 16 characters. Generate with `openssl rand -hex 32`. |
 | `MEMBER_SESSION_IDLE_SECONDS` | No | `604800` (7 days) | Idle timeout for a member session; minimum 60 seconds. A request after this window revokes the session. |
 | `MEMBER_SESSION_ABSOLUTE_SECONDS` | No | `2592000` (30 days) | Absolute session lifetime from login; also used as the cookie `Max-Age`. |
 | `MEMBER_SESSION_TOUCH_SECONDS` | No | `60` | Minimum interval between `last_seen_at` writes; avoids a database write on every polling request. |
 | `MEMBER_SESSION_MAX_ACTIVE` | No | `10` | Maximum active sessions per member (1–100); the oldest sessions are revoked when a new login exceeds the cap. |
 | `CRON_SECRET` | For retention | — | Shared secret required by `POST /api/cron/retention`. The route returns `503` if unset. |
-| `SQLITE_DATA_DIR` | No | `<cwd>/data` | Directory for the SQLite files: `nexusfit.db` (default tenant), `registry.db` (tenant registry) and one database per additional tenant. Useful on read-only filesystems (e.g. Vercel → `/tmp`). When `VERCEL` is set and this is missing, the app falls back to `/tmp/nexusfit` and logs a warning. |
-| `DEMO_MODE` | No | — | One-variable demo setup: seeds the demo members (`NX-8492` / `NX-3109`, PIN `1234`), the admin password `admin1`, the trainer password `trainer1` and a known demo session secret, even when `NODE_ENV=production`. **Never on a real deployment.** |
-| `SEED_DEMO_MEMBERS` | No | — | Narrower alternative to `DEMO_MODE`: seeds only the demo members (`NX-8492` / `NX-3109`, PIN `1234`) in production. Demo instances only. |
+| `DATABASE_URL` | **Yes** | — | Postgres DSN, e.g. `postgres://nexusfit_app:...@localhost:5432/nexusfit`. NexusFit stores everything in Postgres; there is no embedded-database fallback. The app must connect as a **non-superuser** role (`nexusfit_app`), because a superuser bypasses Row Level Security and every tenant would see every other tenant's rows. |
+| `DATABASE_POOL_MAX` | No | `10` | Maximum pooled connections. Ten is deliberate for a single gym on a 4 GB VPS, where Postgres' default of 100 would be the largest memory consumer on the box. |
+| `DEMO_MODE` | No | — | Switches the seeding helpers to known demo values (`admin1` / `trainer1` and the `NX-8492` / `NX-3109` members) even when `NODE_ENV=production`, and makes `instrumentation.ts` warn at boot that demo credentials are active. **Caveat: the boot-time seeding entry point is currently not called, so on a deployed instance this flag has no effect beyond that warning** — see [Known Gaps](#known-gaps--roadmap). **Never on a real deployment.** |
+| `SEED_DEMO_MEMBERS` | No | — | Narrower alternative to `DEMO_MODE`: same demo-member seeding, members only. Subject to the same caveat — it is warn-only in the current build. Demo instances only. |
 | `TRAINER_PASSWORD` | No | — | Optional legacy shared trainer password for the default tenant. Staff trainer accounts created in Admin → Προσωπικό do not depend on it. Unset in production disables only the legacy shared login; development/demo fall back to `trainer1`. Rotate with `npm run tenant:password -- default trainer '<new>'`. |
 | `ACCESS_CONTROL_KEY` | For QR access | — | Shared secret (16+ chars) that the entrance scanner sends in `x-access-key` to `POST /api/access/scan`. Unset disables QR access. |
 | `GYM_TIMEZONE` | No | `Europe/Athens` | Timezone used to group visits into weekday/hour buckets for the occupancy forecast. |
@@ -497,9 +527,14 @@ returns `503`.
 | `NEXT_PUBLIC_THEME_PREVIEW` | No | shown | Build-time flag. Set to `0` to hide the theme preview control and the `?theme=` override. Unset (e.g. a Vercel preview) shows them; the Docker build defaults to `0`. |
 | `PORT` / `HOSTNAME` | No | `3000` / — | Standalone/Docker server binding (read by the Next.js server, not by app code). |
 | `SITE_DOMAIN` | Docker only | `localhost` | Domain Caddy uses for TLS in `docker-compose.yml`. |
-| `DATA_DIR` | Docker only | `/data` | Directory the **backup sidecar** (`deploy/backup.mjs`) snapshots. Set in `docker-compose.yml`; not read by the app. |
-| `BACKUP_DIR` | Docker only | `/backups` | Where the backup sidecar writes its snapshots. Set in `docker-compose.yml`. |
-| `BACKUP_RETENTION_DAYS` | Docker only | `14` | How many days of snapshots the backup sidecar keeps. Set in `docker-compose.yml`. |
+| `POSTGRES_DB` | Docker only | — | Database name for the `postgres:17-alpine` service, and the `PGDATABASE` the backup sidecar dumps. Read by `docker-compose.yml`, not by app code. |
+| `POSTGRES_USER` | Docker only | — | The **owner/superuser** role: the `migrate` service, the provisioning CLIs and `pg_dump` connect as it. Never given to the app — a superuser bypasses Row Level Security. |
+| `POSTGRES_PASSWORD` | Docker only | — | The owner role's password. `openssl rand -hex 24`. |
+| `POSTGRES_APP_PASSWORD` | Docker only | — | The `nexusfit_app` password. Read **once**, on first initialisation of an empty volume, by `deploy/postgres/init-app-role.sh`. Changing it later does not rotate the role — use `ALTER ROLE`. |
+| `MIGRATION_DATABASE_URL` | Docker only | — | The **privileged** DSN (`nexusfit_owner`), used only by the one-shot `migrate` service. Migrations cannot run as the app role, which has no DDL permission. |
+| `BACKUP_DIR` | Docker only | `/backups` | Where the backup sidecar writes its `pg_dump -Fc` archives. Set in `docker-compose.yml`, bind-mounted from `deploy/backups/`. |
+| `BACKUP_RETENTION_DAYS` | Docker only | `14` | Archives older than this many days are deleted by the backup sidecar. |
+| `ALLOW_MIGRATE_AS_SUPERUSER` | Docker only | `1` in compose | Set by `docker-compose.yml` for the one-shot `migrate` service, whose DSN names `POSTGRES_USER` — a superuser, which is correct for migrations and fatal for the app. Without it `deploy/migrate.mjs` refuses a DSN whose role is `postgres`, so an accidental superuser default cannot slip through silently. |
 
 > **Model selection:** `GEMINI_MODEL` overrides the default `gemini-2.0-flash-lite`
 > (see the table above). The value is validated as a URL path segment, so a typo
@@ -507,43 +542,193 @@ returns `503`.
 
 ---
 
-## Data Layer (SQLite)
+## Data Layer (Postgres)
 
-Access goes through `src/lib/sqliteDb.ts`, a stable **re-export facade** over the
-modules in `src/lib/db/` (`connection`, `schema`, then one module per table family).
-Callers keep importing the same names; the split is invisible to them. `getDatabase()`
-in `db/connection.ts` is a lazy per-tenant singleton: it creates the data directory,
-opens the tenant's database, creates the schema and seeds defaults on first use.
+The schema and every query live in `src/lib/db/postgres/`. There is no second
+implementation and no embedded database.
+
+**The `Repository` seam.** `src/lib/db/repository.ts` declares one async
+interface — 76 methods — and `src/lib/db/index.ts` exposes
+`getRepository(tenantId)`, which returns a repository bound to one gym and caches
+it in a `Map`. Both implementations this project has had were written against
+that same interface, which is why the migration from SQLite to Postgres touched
+the storage layer and left the ~84 call sites outside it alone — callers still
+import `getRepository`, and only the code behind it changed.
+
+`postgres/repository.ts` assembles the whole interface from per-surface
+factories: `membersPg`, `visitsPg`, `staffPg`, `auditPg`, `leadsPg` and
+`contentPg` (which itself composes `configPg`, `floorPlanPg` and `mediaPg`).
+Each factory returns a `Pick<Repository, …>` covering its own tables, so the
+spread in `createPostgresRepository` only type-checks when every method is
+implemented somewhere. Forgetting to port a method is a build error, not a
+runtime `undefined is not a function`.
+
+**Tenant scoping.** `postgres/client.ts` is the only place the tenant is set.
+Every unit of work runs in one transaction that begins with:
+
+```sql
+SET LOCAL ROLE nexusfit_app;
+SELECT set_config('app.tenant_id', $1, true);
+```
+
+`set_config(..., true)` is the bind-parameter equivalent of `SET LOCAL` — `SET`
+is a utility statement and takes no parameters, so the value has to go through a
+function. Both are transaction-scoped, which is the point: a pooled connection
+cannot carry one gym's identity into the next request. The tenant id arrives from
+a `Host` header lookup, so binding it rather than interpolating it removes a
+tenant-boundary injection rather than merely escaping it.
+
+The tenant is bound once, in `createTenantDb`, and every factory receives that
+same bound helper. No individual method sets it, so no method can forget to — and
+that is what makes the row-level policy trustworthy rather than hopeful.
+
+### Schema and migrations
+
+The schema is six ordered SQL files in
+`src/lib/db/postgres/migrations/`:
+
+| File | What it does |
+|---|---|
+| `001_initial.sql` | Every table, plus indexes. Translated from the SQLite DDL: `TEXT` ISO-8601 becomes `TIMESTAMPTZ`, JSON-in-`TEXT` becomes `JSONB`, `BLOB` becomes `BYTEA`, INTEGER-as-boolean becomes `BOOLEAN`, and every table gains `tenant_id`. |
+| `002_rls.sql` | Enables **and forces** Row Level Security on every tenant table, and creates the `tenant_isolation` policy. |
+| `003_roles.sql` | Creates `nexusfit_app` (`NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`) and grants DML only. Re-asserts the attributes on every run, so a role that gained `SUPERUSER` by accident is caught rather than trusted. |
+| `004_floor_plan.sql` | The `floor_plan` table (a `BYTEA` payload, its own table so it never inflates the config blob every visitor downloads), its policy, and an explicit `GRANT`. |
+| `005_visits_one_open_per_member.sql` | Closes pre-existing duplicate open visits, then adds the partial unique index that makes "one open visit per member" an invariant instead of a race. |
+| `006_media_alt_size.sql` | Adds `media.alt` and `media.size` and backfills `size` from `octet_length(data)`. |
+
+`schema_migrations` (`version`, `name`, `applied_at`) records what has run. The
+runner inserts the bookkeeping row in the *same transaction* as the DDL, so a
+failure leaves neither the change nor the record behind, and a retry after a
+crash re-runs exactly the version that did not commit.
+
+### Two roles, and why the split is a security requirement
+
+| Role | Attributes | Used by |
+|---|---|---|
+| `nexusfit_app` | `NOSUPERUSER`, DML only (`SELECT`/`INSERT`/`UPDATE`/`DELETE`), no DDL, no `TRUNCATE`, `SELECT`-only on `tenants` | The long-running application, and nothing else |
+| the migration/owner role | Superuser or table owner; DDL, `pg_dump` | `npm run db:migrate`, the provisioning CLIs, backups |
+
+Both halves are load-bearing, and either one alone silently does nothing:
+
+- `FORCE ROW LEVEL SECURITY` closes the **table owner** exemption. Without
+  `FORCE`, the owner reads every row.
+- Connecting as a **non-superuser** closes the **superuser** exemption. A
+  superuser bypasses every policy unconditionally, with no error to notice.
+
+The side effect of the app role having no DDL is deliberate: the application
+cannot alter its own schema even by accident, so migrations are a separate
+single-writer step.
+
+### Row Level Security
+
+Isolation is a row-level policy, not a convention. Every tenant table carries
+`tenant_id`, and every policy is the same shape:
+
+```sql
+USING      (tenant_id = current_setting('app.tenant_id', true))
+WITH CHECK (tenant_id = current_setting('app.tenant_id', true))
+```
+
+The `true` second argument means "return NULL if unset" instead of raising, and a
+NULL comparison yields NULL — so a transaction that forgot to set the tenant sees
+**no rows**, not all of them. It fails closed.
+
+`USING` covers reads and `WITH CHECK` covers writes, so a tenant cannot insert a
+row belonging to another gym, and cannot address one by primary key. The
+adversarial proof is `src/lib/db/postgres/rls.test.ts`, which runs against a real
+Postgres (PGlite, in WASM) as `nexusfit_app`: it asserts a tenant sees only its
+own members, cannot read another tenant's row even by id, cannot write one, sees
+nothing when no tenant is set, cannot escape by naming another tenant in a
+`WHERE` clause, stays inside its boundary across many sequential tenants, and is
+denied DDL. It also asserts `relforcerowsecurity` on every tenant table, because
+on the first version of that suite `ENABLE` alone left the table owner exempt and
+the test passed while leaking.
+
+`tenants` and `schema_migrations` are deliberately outside the policy: the
+registry has to be readable *before* a tenant is known.
+
+### Running migrations
+
+```bash
+npm run db:migrate          # apply every pending migration
+npm run db:migrate:status   # list applied and pending, change nothing
+```
+
+Both read `DATABASE_URL` and run as whatever role it names, so the migrations
+need a DSN with DDL rights. Migrations are **not** a boot hook: applying DDL while
+the app starts only works if exactly one process boots at a time, which is false
+under PM2 cluster mode and under Kubernetes. In the Docker stack
+(`deploy/docker-compose.yml`) a one-shot `migrate` service runs them, and the app
+waits for it to exit 0.
+
+Each file also opens and closes its own transaction so it can be run by hand with
+`psql -f`; the runner strips that outer pair, because a nested `BEGIN` would let
+the inner `COMMIT` end the runner's transaction early and split the DDL from the
+record that says it ran.
 
 **Schema**
 
+Every table below except `tenants` and `schema_migrations` carries `tenant_id`
+and is under the `tenant_isolation` policy.
+
 | Table | Key columns | Notes |
 |---|---|---|
-| `members` | `id`, `member_code` (unique), `email` (unique), `pin_code`, `tier_name`, `has_ai_access`, `subscription_status`, `expires_at`, `created_at` | `pin_code` stores an `scrypt:…` hash. |
-| `workout_plans` | `id`, `member_id` (FK → members, `ON DELETE CASCADE`), `split_name`, `split_type`, `days_per_week`, `session_duration`, `plan_json`, `created_at` | `plan_json` is the full `GeneratedWorkoutPlan` (capped at 64 KB). |
-| `exercise_logs` | `id`, `member_id` (FK → members, `ON DELETE CASCADE`), `exercise_name`, `weight_kg`, `reps`, `logged_at` | Server-synced progressive-overload weight logs; ordered newest first and deleted with the member. |
-| `lead_inquiries` | `id`, `full_name`, `email`, `phone`, `goal`, `preferred_plan`, `notes`, `status`, `created_at` | `status`: `pending` / `contacted` / `registered`. |
-| `site_config` | `key` (PK), `value`, `updated_at` | The white-label config, stored under key `gym_config`. Deliberately does **not** hold the floor plan: see `floor_plan`. |
-| `floor_plan` | `id` (PK, always `default`), `payload` (BLOB), `payload_format`, `updated_at` | The gym floor plan, in its own table so it is never part of the `gym_config` blob every visitor downloads. One row per tenant database. `payload` is the plan **gzipped** behind a 3-byte `NF` + format-tag envelope (`payload_format` = `gzip`), which makes the stored row 21-103x smaller than the plain-text column it replaced; `src/lib/db/floorPlanCompression.ts` owns the container and the 8 MB inflate cap, and the data layer treats the contents as opaque bytes — the plan's format belongs to `src/modules/gym-floor-plan` and the codec seam at `src/app/api/floor-plan/codec.ts` (see [`docs/features/gym-floor-plan.md`](docs/features/gym-floor-plan.md)). A pre-existing `plan_json TEXT` row is compressed in place on first boot and the legacy column is removed. |
-| `media` | `id`, `filename`, `mime`, `size`, `alt`, `data` (BLOB), `created_at` | Gallery photos, stored in the tenant database so backups and isolation cover them. |
-| `visits` | `id`, `member_id` (FK → members, `ON DELETE CASCADE`), `checked_in_at`, `checked_out_at`, `last_activity_at`, `created_at` | One row per visit; open visits (`checked_out_at IS NULL`) feed the occupancy count. Idle/stale visits close at `min(now, base + window)`. |
-| `staff_accounts` | `id`, `name`, `email` (unique), `role` (`admin`/`trainer`), `password_hash`, `permissions` (JSON), `active`, `created_at`, `updated_at`, `last_login_at` | Named staff accounts per tenant. Deleting/deactivating the account or rotating its password revokes its `staff_sessions` immediately; password hashes never leave the server. |
-| `staff_sessions` | `id` (PK), `actor_key`, `role`, `created_at`, `expires_at`, `revoked_at` | Server-side sessions for legacy admin/trainer logins and named staff accounts (`id` stores SHA-256 of the cookie session id). Checked on every admin/trainer request for revocation and expiry. |
-| `audit_log` | `id`, `actor_id`, `actor_name`, `actor_email`, `actor_role`, `actor_legacy`, `action`, `entity_type`, `entity_id`, `details` (JSON), `ip`, `created_at` | Append-only staff/admin action history. Retained 12 months and purged by the retention cron; actor identifiers are anonymized when a staff account is deleted. |
-| `member_notifications` | `id`, `member_id` (FK → members, `ON DELETE CASCADE`), `type`, `title`, `body`, `dedupe_key`, `read_at`, `created_at` | In-app notification feed. Unique `(member_id, dedupe_key)` makes generation idempotent; deleted with the member. |
+| `tenants` | `id` (PK), `name`, `domains` (JSONB, GIN-indexed), `admin_password_hash`, `trainer_password_hash`, `access_key_hash`, `created_at` | The registry: which gym owns which `Host`. Read by the app; written only by the provisioning CLIs. |
+| `schema_migrations` | `version` (PK), `name`, `applied_at` | One row per applied migration, written in the same transaction as its DDL. |
+| `members` | `id`, `member_code`, `email`, `pin_code`, `tier_name`, `has_ai_access` (BOOLEAN), `subscription_status`, `expires_at` (DATE), `created_at` (TIMESTAMPTZ) | `pin_code` stores an `scrypt:…` hash. `UNIQUE (tenant_id, member_code)` and `UNIQUE (tenant_id, email)` — per gym, not globally, because two gyms may both have an `NX-1000`. |
+| `member_avatars` | `member_id` (PK, FK → `members` ON DELETE CASCADE), `tenant_id`, `data` (BYTEA), `mime_type`, `width`, `height`, `size_bytes`, `updated_at` | Profile pictures, resized server-side to ≤512 px and re-encoded as JPEG with EXIF stripped (~37 KB each). One row per member, replaced on re-upload. Kept out of `media` so a person's face is not published with the venue gallery, and out of `members` so the roster query never drags blobs. The FK cascade means erasing a member removes their photo. |
+| `workout_plans` | `id`, `member_id` (FK → members, `ON DELETE CASCADE`), `plan_json` (JSONB), `created_at` | `plan_json` is the full `GeneratedWorkoutPlan`, stored as a JSON value rather than a string. No size cap is enforced on this path today — the route validates only that a `plan` is present. |
+| `exercise_logs` | `id`, `member_id` (FK → members, `ON DELETE CASCADE`), `exercise_name`, `weight_kg` (NUMERIC), `reps`, `logged_at` | Server-synced progressive-overload weight logs; ordered newest first and deleted with the member. |
 | `member_sessions` | `session_id_hash` (PK), `member_id` (FK → members, `ON DELETE CASCADE`), `created_at`, `last_seen_at`, `expires_at`, `revoked_at`, `ip`, `user_agent` | Server-side member sessions. Only the SHA-256 hash of the session id is stored; expiry and revocation are enforced on every member API. Expired/revoked rows are purged by the retention cron. |
-| `access_events` | `id`, `member_id` (FK → members, `ON DELETE CASCADE`), `event_type`, `details` (JSON), `created_at` | Duplicate-entry and quick-re-entry anomalies for the weekly alarm. Retained 12 months and purged by the retention cron. |
+| `visits` | `id`, `member_id` (FK → members, `ON DELETE CASCADE`), `check_in_at`, `check_out_at`, `last_activity_at` | One row per visit; open visits (`check_out_at IS NULL`) feed the occupancy count. A **partial unique index** on `(tenant_id, member_id) WHERE check_out_at IS NULL` makes the one-open-visit rule an invariant, so two concurrent check-ins cannot both succeed. Idle/stale visits close at `min(now, base + window)`. |
+| `access_events` | `id` (BIGINT identity), `member_id` (FK → members, `ON DELETE CASCADE`), `event_type`, `details` (JSONB), `created_at` | Duplicate-entry and quick-re-entry anomalies for the weekly alarm. Retained 12 months and purged by the retention cron. |
+| `staff_accounts` | `id`, `name`, `email`, `role` (`admin`/`trainer`), `password_hash`, `permissions` (JSONB), `active` (BOOLEAN), `created_at`, `updated_at`, `last_login_at` | Named staff accounts per tenant, `UNIQUE (tenant_id, email)`. Deactivating the account or rotating its password revokes its sessions immediately; password hashes never leave the server. |
+| `staff_sessions` | `id` (PK), `actor_key`, `role`, `created_at`, `expires_at`, `revoked_at` | Server-side sessions for legacy admin/trainer logins and named staff accounts (`id` stores the SHA-256 of the cookie session id). Checked on every admin/trainer request for revocation and expiry. |
+| `audit_log` | `id` (BIGINT identity), `actor_id`, `actor_name`, `actor_email`, `actor_role`, `actor_legacy` (BOOLEAN), `action`, `entity_type`, `entity_id`, `details` (JSONB), `ip`, `created_at` | Append-only staff/admin action history. Retained 12 months and purged by the retention cron; actor identifiers are anonymized when a staff account is deleted. Paged on `created_at DESC, id DESC`, because a timestamp alone does not order two rows written in the same millisecond. |
+| `member_notifications` | `id`, `member_id` (FK → members, `ON DELETE CASCADE`), `type`, `title`, `body`, `dedupe_key`, `read_at`, `created_at` | In-app notification feed. `UNIQUE (member_id, dedupe_key)` makes generation idempotent via `ON CONFLICT DO NOTHING`; deleted with the member. |
+| `lead_inquiries` | `id`, `full_name`, `email`, `phone`, `goal`, `preferred_plan`, `notes`, `status`, `created_at` | `status`: `pending` / `contacted` / `registered`. |
+| `site_config` | `(tenant_id, key)` (PK), `value` (JSONB), `updated_at` | The white-label config, stored under key `gym_config`. Deliberately does **not** hold the floor plan: see `floor_plan`. |
+| `floor_plan` | `(tenant_id, id)` (PK, `id` always `default`), `payload` (BYTEA), `payload_format`, `updated_at` | The gym floor plan, in its own table so it is never part of the `gym_config` blob every visitor downloads. `payload` is **gzipped** behind a 3-byte `NF` + format-tag envelope (`payload_format` = `gzip`); `src/lib/db/postgres/floorPlanPg.ts` owns the container and the 8 MB inflate cap, and the data layer treats the contents as opaque bytes — the plan's format belongs to `src/modules/gym-floor-plan` and the codec seam at `src/app/api/floor-plan/codec.ts` (see [`docs/features/gym-floor-plan.md`](docs/features/gym-floor-plan.md)). A corrupt or hostile blob degrades to "no plan", never to a crash. |
+| `media` | `id`, `filename`, `mime_type`, `size`, `alt`, `data` (BYTEA), `published`, `created_at` | Gallery photos, stored in the database rather than on disk, so a `pg_dump` backup and the row policy both cover them. |
 
 **Guarantees**
 - **PIN hashing** — `passwordHash.ts` uses async `scrypt` with a per-hash salt and compares
-  with `timingSafeEqual`. A one-time idempotent migration re-hashes any legacy
-  plaintext PINs found in the table.
-- **PINs never leave the server** — `getAllMembersAdmin()` selects an explicit column
-  list that omits `pin_code`; the admin API can never return it.
-- **Input validation** at the boundary — email regex, PIN format `^\d{4,6}$`, name
-  length 2–80, notes truncated to 2000 chars.
-- **Graceful degradation** — `getSavedGymConfig()` falls back to `defaultGymConfig`
-  if the row is missing or corrupt, so the site always renders.
+  with `timingSafeEqual`. The sync variants exist only for seeding and CLIs.
+  `verifyPin` still accepts a stored value that is not a `scrypt:` hash by
+  comparing it directly, which keeps a hand-written or pre-hash row working.
+- **PINs never leave the server** — the admin projection
+  (`ADMIN_COLUMNS` in `membersPg.ts`) is an explicit column list that omits
+  `pin_code`; the admin API can never return it.
+- **Input validation** at the boundary — email regex, PIN format `^\d{4,8}$`, name
+  length 2–80, lead notes truncated to 2000 chars.
+- **Graceful degradation** — `getGymConfig()` falls back to `defaultGymConfig`
+  if the row is missing, unparseable or the query fails, so the site always renders.
+
+### Migrating from SQLite
+
+**SQLite support was removed in this release.** There is no fallback: if
+`DATABASE_URL` is unset the app throws at pool construction rather than starting
+on a local file.
+
+An existing SQLite deployment must move its data across by hand:
+
+1. **Export** from the old database. `sqlite3 data/nexusfit.db .dump`-style
+   exports and the tenant registry at `data/registry.db` are the starting point.
+2. **Create the schema**: `npm run db:migrate` against the new Postgres database,
+   as a role with DDL rights.
+3. **Provision the tenants** with `npm run tenant:create` (the `tenants` rows),
+   then **import** the per-tenant rows, setting `tenant_id` on every one.
+4. **Re-hash nothing, but check the shape:** `pin_code` hashes carry over
+   unchanged, because the `scrypt:` format is the same. Timestamps must be
+   converted from ISO-8601 text to real `TIMESTAMPTZ` values, and any
+   JSON-in-`TEXT` column becomes `JSONB`.
+
+**No automated export tool ships yet.** There is no migration script, no
+`--from-sqlite` flag, and no compatibility shim in this repository; `scripts/`
+contains the Postgres migration runner, the two tenant CLIs and two checkers.
+Treat the steps above as a manual runbook, and rehearse it against a copy before
+cutting over — the row-level policy means a row imported without the right
+`tenant_id` is invisible rather than merely misplaced.
 
 ---
 
@@ -569,9 +754,10 @@ standard error message if the handler throws.
 | `POST` | `/api/auth/member` | `{ identifier, pin }` (member code **or** email + PIN). Creates a server-side session and sets the **HMAC-signed** member cookie (`nexusfit_member_id`; `__Host-` prefixed in production; HttpOnly, `Secure` in prod, `SameSite=Lax`; cookie up to 30 days, server idle timeout 7 days by default). | `200 { success, member }`, `400`, `401`, `503` (no `SESSION_SECRET`), `500` |
 | `POST` | `/api/auth/logout` | Revokes the current server-side session and clears the cookie. `{ "all": true }` revokes every session for the member. | `200 { success, all }` |
 | `GET` | `/api/member/me` | Returns the signed-in member's live profile, subscription status and saved plans (`Cache-Control: no-store`). | `200 { success, member }`, `401`, `404` |
+| `GET` | `/api/member/avatar` | The signed-in member's own profile picture, as JPEG with `Cache-Control: private` and an ETag. Takes **no member id** — it always serves the session's member, so there is no reference to tamper with. | `200 image/jpeg`, `304`, `401`, `404` |
 | `GET` | `/api/member/sessions` | Lists the member's active sessions (hashed id, created/last-seen/expiry, IP, user agent, `current`). | `200 { success, sessions }`, `401` |
 | `DELETE` | `/api/member/sessions?id=<hashed-id>` | Revokes one of the member's sessions; revoking the current one also clears the cookie. | `200 { success, revokedCurrent }`, `400`, `401`, `404` |
-| `POST` | `/api/member/workouts` | `{ plan }`. Requires the member session cookie (`nexusfit_member_id`, or its `__Host-` production name). Enforces 64 KB limit and ownership check. | `200 { success }`, `400` invalid plan, `401` not authenticated |
+| `POST` | `/api/member/workouts` | `{ plan }`. Requires the member session cookie (`nexusfit_member_id`, or its `__Host-` production name); the member is taken from that session, so a caller cannot write another member's plan. No size cap is enforced beyond the platform's request-body limit. | `200 { success }`, `400` missing or unsaveable plan, `401` not authenticated |
 | `GET` | `/api/member/logs` | Lists the signed-in member's recent exercise weight logs (`Cache-Control: no-store`). | `200 { success, logs }`, `401` |
 | `POST` | `/api/member/logs` | `{ exerciseName, weightKg, reps, loggedAt? }`. Saves a server-synced weight entry. | `201 { success, log }`, `400`, `401` |
 | `GET` | `/api/member/export` | GDPR access/portability: downloads the signed-in member's data, plans, exercise logs, visits, notifications, access events and session history as JSON (`Content-Disposition: attachment`). Requires the member cookie. | `200` file, `401`, `404` |
@@ -699,9 +885,9 @@ class schedule, trainers and pricing plans. Its shape is the `GymConfig` type in
   is served by `/api/floor-plan`, so the plan never inflates the config payload every
   visitor downloads and an unrelated admin save never rewrites it. Its format belongs to
   the portable [`src/modules/gym-floor-plan`](src/modules/gym-floor-plan/README.md)
-  module; the data layer stores the plan as **opaque bytes**, gzipped on the way to disk
-  (`src/lib/db/floorPlanCompression.ts`), and the routes are the only place those bytes
-  meet the plan object — through the single codec seam in
+  module; the data layer stores the plan as **opaque bytes**, gzipped into a `BYTEA`
+  column (`src/lib/db/postgres/floorPlanPg.ts`), and the routes are the only place
+  those bytes meet the plan object — through the single codec seam in
   [`src/app/api/floor-plan/codec.ts`](src/app/api/floor-plan/codec.ts).
 
 To re-brand for another gym you change the seeded config (via admin, or by editing
@@ -712,33 +898,47 @@ To re-brand for another gym you change the seeded config (via admin, or by editi
 ## Multi-tenancy (many gyms, one deployment)
 
 One Next.js process can serve many independent gyms. Each gym is a **tenant** with
-its own database file, its own admin credentials and its own gym config; the
-process resolves the tenant from the request's `Host` header.
+its own admin credentials, its own gym config and its own rows; the process
+resolves the tenant from the request's `Host` header. All gyms share one Postgres
+database, and a row-level policy keeps their rows apart.
 
 **How a request is routed**
 
 1. The host is normalised (`port` stripped, lower-cased) and looked up in the
    tenant registry, which is cached in memory for 10 seconds.
-2. The matching tenant id is passed to `getRepository(tenantId)`, which is bound
-   to that tenant's database — a repository instance cannot reach another gym's
-   data.
+2. The matching tenant id is passed to `getRepository(tenantId)`, which returns a
+   repository bound to that tenant: every call runs in a transaction that sets
+   `app.tenant_id` first, so the row-level policy limits it to one gym's rows.
 3. **Unmatched hosts fall back to the `default` tenant**, so `localhost`, an IP
    address or your existing single-gym domain keep working with no configuration.
 
 > Tenant resolution happens in the Node runtime (route handlers), **not** in the
 > Next proxy. The proxy only performs the cheap same-origin/CSRF check; keeping
-> tenant lookup and SQLite access in route handlers avoids coupling the global
+> tenant lookup and database access in route handlers avoids coupling the global
 > request path to the data layer.
 
-**The tenant registry** lives in its own SQLite database at `data/registry.db`
-(`tenants` table: `id`, `name`, `domains`, `admin_password_hash`,
-`trainer_password_hash`, `access_key_hash`, `created_at`) in WAL mode. If a
-transient DB error occurs while refreshing the domain cache, the previous valid
-mapping is preserved rather than collapsing custom domains to `default`. A `default`
-tenant is seeded automatically on first use from `ADMIN_PASSWORD` (and optional
-`TRAINER_PASSWORD`), so an upgrade from single-tenant needs no manual step.
+**The tenant registry** is the `tenants` table (`id`, `name`, `domains` (JSONB,
+GIN-indexed), `admin_password_hash`, `trainer_password_hash`, `access_key_hash`,
+`created_at`). It sits outside the row policy on purpose: the lookup happens
+before any tenant is known, so it cannot run inside a tenant-scoped transaction.
+`003_roles.sql` therefore grants the app role `SELECT` on it and nothing more;
+writes go through the provisioning CLIs. If a transient error occurs while
+refreshing the domain cache, the previous valid mapping is preserved rather than
+collapsing custom domains to `default`.
 
-**Provisioning a gym**
+**Why tenant resolution stayed synchronous.** `resolveTenantIdFromHeaders` is
+called on every request. Postgres is async, and making the resolver async would
+have meant threading a promise through every call site for no behavioural gain.
+Instead it answers from a `Map` rebuilt at most once per 10-second TTL; on a miss
+it serves the cached (possibly stale) map and refreshes in the background,
+single-flighted so concurrent requests cannot stampede the database. A cold cache
+falls back to `DEFAULT_TENANT_ID`, which is what an unknown host resolves to
+anyway. `getTenant`, `listTenants` and `createTenant` *are* async — they serve the
+admin console and the CLIs, where a promise is free.
+
+**Provisioning a gym.** A tenant is a row in `tenants`; nothing else has to be
+created, because every table already exists and the config falls back to
+`defaultGymConfig` until an admin saves one.
 
 ```bash
 # id, display name, domain(s), admin password, optional trainer password
@@ -748,9 +948,21 @@ npm run tenant:create -- iron "Iron Gym" iron.example.com 'S3cret!' 'TrainerS3cr
 npm run tenant:password -- iron trainer 'NewTrainerS3cret!'
 ```
 
-Its database (`data/tenants/iron.db`) is created and seeded with the default gym
-config on the first request. Removing a gym means deleting its database file and
-its registry row.
+Both scripts take `DATABASE_URL` and write with whatever role it names. That has
+to be the owner/migration role here: `nexusfit_app` may only `SELECT` from
+`tenants`, so provisioning as the app role fails with `permission denied`. New
+tenants are live on the next request — the registry is re-read per 10-second
+cache window, so no restart is needed. Removing a gym means deleting its `tenants`
+row, which cascades to every tenant table.
+
+> **Check this before you deploy a fresh database.** `seedDefaultTenant()` (the
+> `ADMIN_PASSWORD` → default tenant path) is exported by `src/lib/tenants.ts` but
+> is currently called only from tests: nothing invokes it at boot. On a database
+> where no tenant row was created, every host resolves to `default`, `getTenant`
+> returns `null`, and admin login answers `503` — by design, because the
+> credential does not exist. Run `npm run tenant:create -- default ...` once
+> against a new database, and treat the seeding gap as a known defect rather than
+> an operator mistake.
 
 **Multiple admins:** each tenant has its own staff table and its own data. Named
 admin and trainer accounts are stored per tenant, their sessions are bound to
@@ -769,15 +981,20 @@ group/shared member registry, because QR tokens and member sessions are
 tenant-bound by design. Decide first whether the locations are independent
 franchises or one chain with cross-location access.
 
-**Data layout**
+**Data layout.** There is no data directory any more. One Postgres database holds
+every gym:
 
 ```
-data/
-├── registry.db          # tenant registry (which gym owns which domain)
-├── nexusfit.db          # the default tenant (kept at the original path)
-└── tenants/
-    ├── iron.db          # one database per additional gym
-    └── ...
+nexusfit (one Postgres database)
+├── tenants              # which gym owns which Host — outside the row policy
+├── members              # every tenant's rows, filtered by app.tenant_id
+├── visits
+├── workout_plans
+├── staff_accounts
+├── audit_log
+├── site_config
+├── floor_plan
+└── …                    # every other table carries tenant_id
 ```
 
 **Adding a gym is a three-step operation:** create the tenant, point its DNS at
@@ -788,17 +1005,29 @@ domain can share a wildcard certificate.
 
 **Operational notes**
 
-- Backups must cover the whole data directory — `deploy/backup-db.sh` and the
-  compose backup sidecar archive `data/` (registry + every tenant database).
-- Lead retention (`/api/cron/retention`) runs against **every** tenant.
+- Backups are a `pg_dump -Fc` of the whole database, so they cover every tenant at
+  once. `deploy/backup-db.sh` (cron) and the compose `db_backup` sidecar produce
+  the same artefact. Both must run as the privileged owner role: `pg_dump` sets
+  `row_security = off`, and the app role is subject to the policy, so a dump taken
+  as `nexusfit_app` either errors out or writes an incomplete archive. Both
+  scripts refuse that role rather than guess.
+- Lead retention (`/api/cron/retention`) iterates **every** tenant returned by
+  `listTenants()`; a gym with no rows is a no-op, not an error.
 - Rate limits are keyed by `tenantId + IP`, so one gym cannot consume another
-  gym's allowance.
+  gym's allowance. They are still held in process memory, so the limit is per
+  process — see [Known Gaps](#known-gaps--roadmap).
 
-**Known limitations:** the audit log is append-only in each tenant's SQLite
-database (no external SIEM export), and IP addresses come from the request
-headers — configure trusted proxy headers before relying on them for forensics.
-For a large number of gyms or multiple app instances, move the repository from
-per-tenant SQLite to Postgres; the `Repository` seam is already in place.
+**Known limitations:** the audit log is append-only per tenant, but it has no
+external SIEM export — it is read through `/api/admin/audit` and nothing pushes
+it anywhere. IP addresses come from the request headers, so configure trusted
+proxy headers before relying on them for forensics. Tenants are now rows rather
+than files, so cross-gym reporting is a `SELECT` away — but no report exists yet,
+and every query that ignores `app.tenant_id` reads nothing rather than everything.
+
+**What is *not* covered by the row policy:** `tenants` itself. It has to be
+readable before a tenant is known, so one gym's registry row (its id, display
+name and domains) is visible to the code path that resolves a host. No member,
+plan, visit or config row is.
 
 ---
 
@@ -814,13 +1043,33 @@ with an offline AI coach and an exercise checklist that makes **zero network req
 ## Security
 
 - **No SQL injection surface** — every query is a prepared statement with bound
-  parameters.
+  parameters. The one value that cannot be a parameter (`SET LOCAL ROLE`) is a
+  fixed constant, not input.
+- **Tenant isolation is a database policy, not a convention.** The boundary used
+  to be the filesystem: each gym had its own `nexusfit.db`, so a query physically
+  could not reach another gym's rows. That guarantee is gone by construction once
+  every gym shares one database, so it was re-established *inside* the database
+  instead: every tenant table carries `tenant_id` and is under
+  `FORCE ROW LEVEL SECURITY` with a `tenant_isolation` policy, and every unit of
+  work runs in a transaction that sets `app.tenant_id` first. The application
+  connects as `nexusfit_app`, which is `NOSUPERUSER` — a superuser bypasses every
+  policy silently, so that attribute is as load-bearing as the policy itself.
+  A transaction that fails to set the tenant sees **no rows** rather than all of
+  them, because `current_setting('app.tenant_id', true)` returns NULL and a NULL
+  comparison fails closed. The proof is
+  `src/lib/db/postgres/rls.test.ts`, which asserts against a real Postgres that
+  one tenant cannot read, write or address another tenant's rows by primary key,
+  cannot escape through a `WHERE` clause, and that an unset tenant sees nothing.
+  The honest limitation: this is one policy in one place instead of a filesystem
+  boundary, and it depends on the role staying `NOSUPERUSER` — which is why
+  `003_roles.sql` re-asserts that attribute on every migration rather than only
+  at creation, and why a test asserts it.
 - **Admin & staff auth** — legacy admin, legacy trainer, and named staff accounts
   all issue HMAC-SHA256 signed cookies backed by server-side `staff_sessions` rows
   (8 h TTL, checked on every request for expiry and revocation, timing-safe
   `DUMMY_SCRYPT_HASH` checks on missing accounts). Deleting/deactivating a staff
   account, rotating its password, or calling logout revokes the sessions immediately.
-- **Member auth** — scrypt-hashed PINs, `timingSafeEqual` comparison, and an **HMAC-SHA256 signed, tenant-bound** session cookie (HttpOnly, `Secure` in production) that cannot be forged from a guessable member id or replayed against another gym. The cookie carries a random session id and absolute expiry; every member API checks `member_sessions` in the tenant database, so logout, per-device revocation, logout-all, PIN changes, member deletion and idle/absolute expiry take effect immediately.
+- **Member auth** — scrypt-hashed PINs, `timingSafeEqual` comparison, and an **HMAC-SHA256 signed, tenant-bound** session cookie (HttpOnly, `Secure` in production) that cannot be forged from a guessable member id or replayed against another gym. The cookie carries a random session id and absolute expiry; every member API checks `member_sessions`, so logout, per-device revocation, logout-all, PIN changes, member deletion and idle/absolute expiry take effect immediately.
 - **Member session lifecycle** — default idle timeout 7 days, absolute lifetime 30 days (both configurable by env), at most 10 active sessions per member (oldest revoked first), `last_seen_at` written at most once per minute, and expired/revoked rows purged by the retention cron. Login/logout/revocation/idle-expiry events are audited. The member profile menu exposes all-device logout and the portal lists active devices with individual revoke buttons.
 - **Staff permissions** — enforced server-side in `trainerRoute()`; UI tab hiding
   is only cosmetic. Permission changes apply on the next request without re-login.
@@ -838,10 +1087,15 @@ with an offline AI coach and an exercise checklist that makes **zero network req
   (per IP and per member code), admin/trainer login (per IP and email), kiosk
   check-in and lead submissions, using separate bounded IP and entity-identifier
   bucket maps so identifier flooding cannot evict IP limits.
-- **No known-credential accounts in production** — demo members (`NX-8492` / PIN
-  `1234`) and the `admin1` admin fallback are seeded only outside production and
-  only for the default tenant, unless `DEMO_MODE=1` (or, for the members alone,
-  `SEED_DEMO_MEMBERS=1`) is set explicitly for a demo instance.
+- **No known-credential accounts in production** — the seeding helpers still gate
+  the demo credentials on `NODE_ENV !== "production"` or an explicit
+  `DEMO_MODE=1`/`SEED_DEMO_MEMBERS=1`, and `adminSeedPassword()` returns `null` in
+  production rather than falling back to a known value. In the current build that
+  guard is belt-and-braces rather than the only defence: the boot-time seeding
+  entry point is not wired (see
+  [Multi-tenancy](#multi-tenancy-many-gyms-one-deployment)), so a fresh database
+  contains no accounts at all until an operator provisions a tenant. `NX-8492` /
+  `1234` exists only in tests and the browser demo, not in a deployed instance.
 - **Security headers** set globally in `next.config.ts`: HSTS (2 years, preload),
   `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
   `Referrer-Policy: origin-when-cross-origin`, a `Permissions-Policy` that disables
@@ -871,8 +1125,14 @@ with an offline AI coach and an exercise checklist that makes **zero network req
 - **Startup security warnings** (`instrumentation.ts`) flag a missing or short
   `SESSION_SECRET`/`ADMIN_PASSWORD`/`TRAINER_PASSWORD`/`CRON_SECRET` and an
   accidental demo mode.
-- **Backups are written `0600`** (database snapshots contain member data, PIN
-  hashes and staff password hashes).
+- **Backups are written `0600` and pruned by name** (a `pg_dump` archive contains
+  member data, PIN hashes and staff password hashes). Both backup paths set
+  `umask 077` before creating anything, and the non-Docker script writes to a
+  `.part` file and renames only after a non-empty size check, so a killed job
+  cannot leave a truncated file that a later "do we have a backup?" check counts.
+  The dump runs as the privileged owner role: `pg_dump` sets `row_security = off`,
+  which makes the unprivileged app role fail instead of writing an archive with
+  rows filtered out by the tenant policy.
 - **`poweredByHeader: false`** and **`console.*` stripped in production**.
 
 **Privacy & cookies**
@@ -905,9 +1165,17 @@ with an offline AI coach and an exercise checklist that makes **zero network req
 
 ## Testing
 
-Vitest runs in a Node environment with the `@` → `src` alias. Every database test
-points `SQLITE_DATA_DIR` at its own `mkdtemp` directory, so suites are isolated and
-safe to run in parallel.
+Vitest runs in a Node environment with the `@` → `src` alias. 64 files and 881
+tests at the time of writing.
+
+Database tests do not need a Postgres server. They run against
+`@electric-sql/pglite` — a real Postgres compiled to WASM — created per file,
+with the seven migrations applied from disk, so the schema, the policies and the
+SQL under test are the ones production runs. `testDatabase.ts` installs the
+in-process database as the process-wide pool (`setTestPool`) and clears the
+per-tenant repository cache, which is what keeps two test files from sharing a
+repository bound to a closed database. The production driver (`pg`) is the one
+path this suite cannot exercise — see [Deployment](#deployment).
 
 ```bash
 npm test                          # full suite
@@ -937,17 +1205,26 @@ on every push to `main` (`.github/workflows/pages.yml`).
 
 **Data layer & tenancy**
 
+Every file below runs against PGlite with the real migrations applied.
+
 | Test file | Coverage |
 |---|---|
-| `src/lib/sqliteDb.test.ts` | Uses an isolated temp `SQLITE_DATA_DIR`; covers seeding, member PIN auth, invalid-PIN rejection, plan persistence/round-trip, invalid payloads, admin member listing (asserts `pin_code` never leaks), member upsert/delete, lead create + status update, gym-config get/update. Cleans up in `afterAll`. |
-| `src/lib/db/connection.test.ts` | `getDataDir()` resolution, connection caching and the on-disk file layout. |
-| `src/lib/db/queries.test.ts` | Characterization tests for the per-entity query modules: ordering, limit clamping, joins and cutoff semantics. |
-| `src/lib/db/floorPlan.test.ts` | Floor-plan storage: byte-for-byte payload round-trip (the data layer never reformats, parses or validates — the codec owns the format), non-text binary payloads, an empty payload kept distinct from "no plan", absent row → `{ payload: null, format: null, updatedAt: null }`, overwrite bumps `updated_at` in a single row, the gzip BLOB actually written to disk, a corrupt blob degrading to "no plan" instead of throwing, idempotent delete, `Repository` accessor, `floor_plan` columns/primary key, idempotent DDL across a simulated restart and tenant isolation. |
-| `src/lib/db/floorPlanCompression.test.ts` | The gzip container: round-trip of plan-shaped and arbitrary binary payloads, the 3-byte `NF` + format-tag envelope, exact compressed-size regression guards at 40/80/120/160 grids, and hostile input (empty, legacy text, bare gzip, unknown tag, truncated, corrupted, random, a gzip bomb past the 8 MB cap) returning `null` without ever throwing. |
-| `src/lib/db/floorPlanMigration.test.ts` | The legacy `plan_json TEXT` → gzip BLOB upgrade against a hand-built old-shaped database: the row survives and decompresses identically, `updated_at` is untouched, the shape converges on a fresh database's, a second/third boot is a no-op, an already-migrated or empty database is left alone, and the on-disk row shrinks 21-103x in a real SQLite file. |
-| `src/lib/db/sqliteRepository.test.ts` | The `Repository` boundary: the SQLite adapter honours the async interface. |
-| `src/lib/tenants.test.ts` | Tenant registry, default-tenant admin seeding and cross-tenant data isolation. |
+| `src/lib/db/postgres/rls.test.ts` | The tenant boundary itself: migrations apply cleanly and are re-runnable, `FORCE` (not just `ENABLE`) is set on every tenant table, a tenant sees only its own members, cannot read another's row by primary key, cannot write one, sees nothing when no tenant is set, cannot escape via a `WHERE` clause, stays inside its boundary across many sequential tenants, and is denied DDL as the app role. |
+| `src/lib/images.test.ts` | Profile-picture normalisation against real images: bounds the long edge without upscaling, keeps the aspect ratio, always emits JPEG even from PNG, applies EXIF orientation before stripping it (a photo stored sideways is the classic bug), removes GPS metadata, and rejects text, SVG, empty and oversized uploads. |
+| `src/lib/db/postgres/roleGuard.test.ts` | The boot guard that refuses to serve if the app is connected as a superuser: passes for the NOSUPERUSER role, fails with a message naming the tenant-boundary consequence, fails closed when the role cannot be read, memoises, and drives `/api/health` to 503 so the Compose healthcheck drains the container. |
+| `src/lib/db/postgres/avatarsPg.test.ts` | Avatar storage on Postgres: one row per member replaced on re-upload, metadata readable without loading bytes, deletion, the foreign-key cascade that removes a photo when a member is erased, and that one tenant cannot read another's picture by exact member id. |
+| `src/lib/db/postgres/repository.test.ts` | The assembled `Repository`: every surface is callable (nothing `undefined`), a member is driven through several surfaces in one flow, separately-written surfaces stay inside their tenant, and one failing surface does not poison the others. |
+| `src/lib/db/postgres/membersPg.test.ts` | Members, identity, sessions and logs: PIN hashing with the hash never returned, malformed payloads rejected rather than thrown, two gyms holding the same member code, a PIN change revoking every session while a rename does not, the session cap under concurrent logins, GDPR erasure cascading to leads, plan JSONB exported as an object, and numeric weight round-trip. |
+| `src/lib/db/postgres/visitsPg.test.ts` | Occupancy and access: counting only open/fresh/recently-active visits, configured capacity and idle window, a zero idle timeout meaning "disabled" rather than "instant", check-in/check-out, re-entry cooldown, stale closing and access-event purges. |
+| `src/lib/db/postgres/staffPg.test.ts` | Staff accounts and sessions: the public projection never carrying a hash, duplicate email refused within a tenant but allowed across tenants, partial patches, `updated_at` bumped, deactivation and password rotation revoking live sessions while a cosmetic change does not, and delete revoking in the same transaction. |
+| `src/lib/db/postgres/contentPg.test.ts` | The content surface end to end: config defaults for a tenant that never saved one, an update round-tripping, a mandatory legal disclosure surviving the database, the template-address migration still firing, a patch applied over the merged config rather than the raw row, and the floor plan's gzip/BYTEA round-trip including "an empty payload is a plan, not no plan". |
+| `src/lib/db/postgres/configPg.test.ts` | The config merge in isolation (it is pure, so this does not need rows): defaults, saved configs spread over them, mandatory legal titles forced, custom sections preserved and unknown ones appended last, the old template address migrated, a custom address neither migrated nor given the template's coordinates, and a hidden coordinate serialised as an absent key rather than `null`. |
+| `src/lib/db/postgres/floorPlanPg.test.ts` | The payload container: the documented 3-byte `NF` + tag envelope, binary and empty round-trips, and hostile input — unknown tag, wrong magic, short blob, non-gzip body, truncated stream, and both a declared and an actual size past the 8 MB cap — returning `null` without throwing or allocating. |
+| `src/lib/tenants.test.ts` | The registry: mapping a domain to its tenant (case and port normalised), fallback to `default`, duplicate ids and taken domains refused, the production `ADMIN_PASSWORD` requirement, cross-tenant data isolation (members, config, authentication, and a row hidden even by exact id), the cache answering repeated lookups without a query and still resolving after the database goes away, and idempotent default-tenancy seeding. |
 | `src/lib/subscription.test.ts` | Subscription/tier gating for premium features. |
+
+Audit, leads and media have no dedicated test file: they are exercised through
+`repository.test.ts` and the route tests. That is a coverage gap, not a claim.
 
 **Domain logic**
 
@@ -991,7 +1268,14 @@ on every push to `main` (`.github/workflows/pages.yml`).
 | `src/components/floor-plan/cellStyle.test.ts` | Brush → cell and brush → style mapping, the `--fp-*` theme properties, and grid/cell inline styles. |
 | `src/components/floor-plan/dimensions.test.ts` | Grid dimension parsing and bounds errors, and the axis label used by the size controls. |
 | `src/components/floor-plan/labels.test.ts` | Greek labels, the square-count declension in both grammatical cases, and the curated colour palette. |
-| `src/app/api/admin/floor-plan/legacyUpgrade.test.ts` | Upgrade path: a database written by the pre-gzip build is migrated on boot and its schema-v2 TEXT row still loads through both route handlers, then is rewritten as the current binary form on the next save. |
+| `src/lib/db/postgres/membersPg.test.ts` | Members, identity, sessions and logs: PIN hashing, a PIN change revoking every session while a rename does not, the session cap under concurrent logins, GDPR erasure cascading to leads, and JSONB plan export. |
+| `src/lib/db/postgres/visitsPg.test.ts` | Occupancy and access: check-in/check-out, the one-open-visit-per-member constraint under a real race, re-entry cooldown, idle and stale closing, and access-event purges. |
+| `src/lib/db/postgres/staffPg.test.ts` | Staff accounts and sessions: CRUD with permission JSON, password rotation revoking live sessions, and the hash never reaching the admin projection. |
+| `src/lib/db/postgres/configPg.test.ts` | Gym config merge: forced legal-disclosure titles, preserved custom sections, appended defaults, and the template-address migration. |
+| `src/lib/db/postgres/contentPg.test.ts` | Notifications, leads and content: idempotent generation by dedupe key, read/unread transitions, and lead status flow. |
+| `src/lib/db/postgres/floorPlanPg.test.ts` | The floor-plan payload: gzipped BYTEA round-trip, format envelope, and the corrupt-row path returning no plan rather than throwing. |
+| `src/lib/db/postgres/repository.test.ts` | The assembled repository: every surface callable rather than `undefined` (a silently dropped factory would still type-check at the call site), a member driven across visits/audit/config in one flow, cross-tenant isolation between surfaces written independently, and one failing surface not poisoning the others. |
+| `src/lib/db/postgres/rls.test.ts` | Tenant isolation against a real Postgres (PGlite): one tenant cannot read, write or address another's rows, an unset tenant sees nothing, the boundary survives many sequential transactions, and the app role is denied DDL. Also asserts `FORCE ROW LEVEL SECURITY` on every tenant table — without it the table owner bypasses every policy. |
 | `src/components/floor-plan/stroke.test.ts` | Pure Bresenham stroke: a dragged stroke covers the expected squares and a single point stays a single cell. |
 | `src/modules/gym-floor-plan/renderSvg.test.ts` | SVG scene: one merged path per appearance rather than per square, correct fills, the fixed void colour, the summary emitted exactly once, the label-size threshold on both sides, and hit-testing at the corners and outside the grid. |
 | `src/components/floor-plan/FloorPlanCanvas.test.tsx` | Renderer component: the map is one `<svg>` (not one node per square), pointer drags resolve to squares through the element box, and the single focus target keeps keyboard painting working. |
@@ -1029,22 +1313,38 @@ failures. Run it after touching env vars, scripts, routes or the schema.
 
 Three supported paths, all detailed in `deploy/DEPLOYMENT_GUIDE.md`.
 
-**Docker Compose (recommended for a VPS)** — `deploy/docker-compose.yml` brings up
-four services:
+> **What is and is not verified.** The Postgres cutover has been exercised
+> through the test suite against an in-process Postgres (PGlite), which runs the
+> real migrations, the real policies and the real SQL. It has **not** been
+> exercised over a TCP connection to a live `pg` server, and the Docker Compose
+> stack below has **not** been brought up end-to-end against a real Docker
+> daemon. Both are believed correct and neither is proven here; treat the first
+> deploy as a rehearsal on a throwaway host, not as a cutover.
 
-- `nexusfit_app` — the app built from `deploy/Dockerfile` (multi-stage `node:26-alpine`,
-  runs as a non-root user, executes the standalone `server.js`), bound to
-  `127.0.0.1:3000` with the SQLite file on the named volume `nexusfit_data`.
-  It has a `/api/health` healthcheck and capped Docker logs.
+**Docker Compose (recommended for a VPS)** — `deploy/docker-compose.yml` brings up
+six services:
+
+- `postgres` — `postgres:17-alpine`, no published port, on the named volume
+  `nexusfit_pgdata`. Its first-boot init script creates the `nexusfit_app` role
+  with a password; the role's *attributes* are then owned by `003_roles.sql`.
+- `migrate` — a one-shot service built from the same image, running
+  `node scripts/migrate.mjs` as the privileged owner role. `restart: "no"`, and
+  the app waits for it to exit 0, so a failed migration stops the deploy instead
+  of half-serving it.
+- `nexusfit_app` — the app built from `deploy/Dockerfile` (multi-stage
+  `node:26-alpine`, runs as a non-root user, executes the standalone `server.js`),
+  bound to `127.0.0.1:3000`. It owns **no** local state: no data volume, no data
+  directory. It has a `/api/health` healthcheck and capped Docker logs.
 - `caddy` — TLS termination, compression and reverse proxy on ports 80/443
   (`deploy/Caddyfile`).
-- `db_backup` — a `node:26-alpine` sidecar that writes a **consistent** snapshot
-  (`VACUUM INTO`) of every database daily and keeps 14 days.
+- `db_backup` — a sidecar built `FROM postgres:17-alpine` so `pg_dump` always
+  matches the server major version. Writes one `pg_dump -Fc` archive daily and
+  keeps 14 days.
 - `retention_cron` — calls the GDPR retention endpoint daily.
 
-Required secrets are enforced by compose; copy `deploy/.env.production.example`
-to `deploy/.env` and fill it in. `.dockerignore` keeps local databases and
-`.env` files out of the image.
+Required secrets are enforced by compose (it refuses to start without them); copy
+`deploy/.env.production.example` to `deploy/.env` and fill it in. `.dockerignore`
+keeps `deploy/backups/`, `.env` files and local artifacts out of the image.
 
 ```bash
 cp deploy/.env.production.example deploy/.env   # fill in the values
@@ -1055,36 +1355,38 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml logs -f nexus
 Step-by-step Hetzner notes (DNS, firewall, updates, restore) are in
 [`deploy/HETZNER.md`](./deploy/HETZNER.md).
 
-**PM2 (bare-metal)** — `deploy/ecosystem.config.js` runs `next start` in cluster mode
-across all cores.
+**PM2 (bare-metal)** — `deploy/ecosystem.config.js` runs `next start` in cluster
+mode across all cores. `DATABASE_URL` comes from the environment, never from that
+committed file, and it must name `nexusfit_app`. `deploy/start.sh` runs
+`npm run db:migrate` with `MIGRATION_DATABASE_URL` before the build, because the
+app role cannot apply DDL. Raising `instances` is a capacity decision with two
+real costs, both documented in the file: the rate limiter is per-process (so a
+documented limit becomes N× the limit), and each worker opens its own pool
+(`instances × DATABASE_POOL_MAX` connections).
 
-**Read-only filesystems / Vercel** — because the app writes SQLite to disk, point
-`SQLITE_DATA_DIR` at a writable path (e.g. `/tmp`) when the filesystem is read-only.
-Note that such paths are ephemeral — this is suitable for testing, not durable hosting.
+**Serverless (Vercel and similar)** — there is no filesystem path to point at a
+database any more, so the old `SQLITE_DATA_DIR=/tmp` workaround is gone. A
+serverless deployment now needs a Postgres reachable from the function, and it
+needs the migrations applied beforehand, from somewhere that is not a request:
+the app role has no DDL. Treat a serverless deploy as a **smoke test only** —
+cold starts and per-invocation connection churn are a poor fit for a pooled
+`pg` client, and nothing here has been tuned for it.
 
-A Vercel deployment is a **smoke test only**: serverless instances are ephemeral and
-do not share `/tmp`, so data written by one request may be invisible to the next.
-
-1. Import the repository in Vercel (framework is auto-detected as Next.js; `engines.node`
-   pins Node 26, which is required for the built-in `node:sqlite`).
-2. **Demo instance:** add a single variable, `DEMO_MODE=1`, scoped to Production
-   *and* Preview. It seeds the demo members, sets the admin password to `admin1`
-   and signs member sessions with a known demo secret, so nothing else is needed.
-3. **Real instance instead:** set `ADMIN_PASSWORD`, `SESSION_SECRET` (at least 16
-   chars), `SQLITE_DATA_DIR=/tmp/nexusfit`, and optionally `GEMINI_API_KEY` and
-   `NEXT_PUBLIC_SITE_URL`. Do **not** set `DEMO_MODE`.
+1. Import the repository in Vercel (framework is auto-detected as Next.js;
+   `engines.node` pins Node 26).
+2. Set `DATABASE_URL` (the `nexusfit_app` DSN) and `SESSION_SECRET` (at least 16
+   chars), plus optionally `GEMINI_API_KEY` and `NEXT_PUBLIC_SITE_URL`.
+3. Apply the migrations from outside the deployment —
+   `DATABASE_URL=<owner DSN> npm run db:migrate` — and provision at least one
+   tenant with `npm run tenant:create`.
 4. Environment variables are only read by a new deployment: after changing them,
    redeploy (`Deployments → ⋯ → Redeploy`) or push a commit.
-5. Open `/admin` with the admin password (or a staff account you create), and the
-   member portal with `NX-8492` / `1234` on a demo instance. If the logs still
-   contain `ADMIN_PASSWORD is not set` or `Demo members were not seeded`, the
-   variables did not reach that deployment.
-6. Staff accounts live in the tenant SQLite database, so on Vercel they are lost
-   on a cold start like all other data. Create them again for a smoke test; use
-   durable hosting for real staff accounts.
+5. Open `/admin` with the admin password of the tenant you provisioned. If the
+   logs contain `ADMIN_PASSWORD is not set`, the variable did not reach that
+   deployment.
 
-For durable data, use Docker Compose (below) or swap the `Repository` implementation
-for Postgres (see [Known Gaps](#known-gaps--roadmap)).
+For durable data, use Docker Compose (above) — Postgres is no longer a thing you
+can swap in later; it is the only data store.
 
 `.next/standalone/` plus `npm run serve:prod` embed only the files the server needs,
 so no `node_modules` install is required at runtime.
@@ -1099,16 +1401,33 @@ persists data in `localStorage`; it deliberately has no server-side functionalit
 
 ## Known Gaps & Roadmap
 
-- **One database per tenant** — isolation comes from separate SQLite files rather
-  than a shared schema with row-level security. Simple and safe, but it does not
-  support cross-gym reporting; a shared Postgres schema with RLS would be the
-  path for that.
+- **Boot-time tenant seeding is not wired** — `seedDefaultTenant()` exists in
+  `src/lib/tenants.ts` and is exercised by tests, but nothing calls it from the
+  application entry points. On a database provisioned only by `db:migrate` there
+  is no `default` tenant row, so admin login answers `503` until one is created
+  with `npm run tenant:create`. This is a defect, not a design choice; the
+  [Multi-tenancy](#multi-tenancy-many-gyms-one-deployment) section documents the
+  workaround.
+- **No SQLite export path** — the SQLite implementation is deleted and no export
+  tool replaced it. Moving an existing deployment across is a manual runbook
+  (see [Migrating from SQLite](#migrating-from-sqlite)); there is no script,
+  flag or compatibility shim.
+- **RLS depends on the deployment** — isolation holds only while the application
+  connects as a `NOSUPERUSER` role. `003_roles.sql` re-asserts the attribute and
+  `rls.test.ts` checks the policy, but nothing verifies the *production* DSN's
+  role at boot: a `DATABASE_URL` that names the owner or `postgres` silently
+  serves every tenant every other tenant's rows. `deploy/start.sh` warns on a DSN
+  that does not look like `nexusfit_app`, and `deploy/migrate.mjs` refuses a
+  superuser unless explicitly allowed — the app itself does not check.
 - **One-time synchronous hashing** — login verification and member creation use
-  async `scrypt`; the initial demo/tenant seed and the legacy-PIN migration still
-  hash synchronously because they run before requests are served.
+  async `scrypt`; the tenant provisioning paths in `tenants.ts` still hash
+  synchronously (`hashPinSync`), which is acceptable for a CLI and a seed but
+  would block the event loop if it ever moved onto a request path.
 - **In-memory rate limiting** — resets on restart and is per-process, so it does
-  not hold under a PM2 cluster or multiple containers. The Docker setup is
-  single-instance by design.
+  not hold under a PM2 cluster or multiple containers. This mattered less when
+  SQLite forced a single writer; Postgres removes that limit, so scaling out now
+  silently multiplies every documented rate limit. `deploy/ecosystem.config.js`
+  says so where an operator will read it.
 - **Theme preview control** — visible by default while a theme is being chosen;
   the Docker build hides it unless built with `NEXT_PUBLIC_THEME_PREVIEW=1`.
 - **CSP is partial** — `base-uri`, `form-action`, `frame-ancestors` and
@@ -1145,6 +1464,10 @@ replace the sample content before deploying publicly. See [NOTICE](./NOTICE).
 
 ## Reference
 
-- `docs/MONITORING.md` — uptime probes, log rotation, backup strategy.
+- `docs/MONITORING.md` — uptime probes, log rotation, and `pg_dump` backup/restore.
 - `docs/CI.md` — CI pipeline and Gitea/Forgejo runner setup.
+- `docs/features/postgres-kubernetes-design.md` — the design behind the tenancy
+  model. Read the tenancy section; the Kubernetes half was never built.
+- `docs/features/gym-floor-plan.md` — the portable floor-plan module and its codec.
 - `docs/50_RULES_WEBSITE_CHECKLIST.txt` — the design/quality checklist this project follows.
+- `SECURITY.md` — vulnerability disclosure and response policy.

@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { Pencil, X } from "lucide-react";
 import { Barcode } from "@/components/Barcode";
+import { MemberAvatar } from "@/components/admin/MemberAvatar";
 import { useEscapeKey } from "@/lib/useEscapeKey";
 
 interface MemberDetail {
@@ -218,6 +219,11 @@ export const MemberDetailModal: React.FC<MemberDetailModalProps> = ({
         {!loading && member && (
           <>
             <div className="flex flex-wrap items-start justify-between gap-3 pr-8">
+              <MemberAvatar
+                memberId={member.id}
+                fullName={member.full_name}
+                canEdit={canEdit}
+              />
               <div>
                 <div className="text-[10px] font-mono uppercase text-accent font-bold">
                   Προφίλ Μέλους
