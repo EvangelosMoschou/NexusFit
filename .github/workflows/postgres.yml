@@ -13,7 +13,7 @@ name: Postgres
 on:
   pull_request:
   push:
-    branches: [main, "feat/**"]
+    branches: [main, dev, "feat/**"]
   workflow_dispatch:
 
 # Least privilege: the job only needs to read the repository.
