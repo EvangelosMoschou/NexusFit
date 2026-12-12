@@ -434,3 +434,29 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: rgb(var(--border-light-rgb));
 }
+
+/* --- Button labels stay on one line -------------------------------------
+   A wrapped label changes the button's height mid-row, so a row of buttons
+   stops lining up and the layout shifts between 320px and 400px. The audit
+   that motivated this: 179 <button> elements, only 7 files using
+   `whitespace-nowrap`, and no base rule at all — nothing was stopping it.
+
+   `nowrap` is the right DEFAULT because the labels that would overflow are the
+   exception, not the rule: at `text-xs` a 32-character Greek label measures
+   roughly 208px, which still fits the ~270px a full-width button gets at 320px.
+   What actually broke was short labels wrapping inside narrow containers —
+   a two-column grid on a phone, or a card with padding.
+
+   A button that genuinely needs to wrap opts out with Tailwind's
+   `whitespace-normal`. That works because utilities sit in a later cascade
+   layer than base, so the utility wins without any specificity fight — no
+   `!important` and no `.btn` class to thread through 179 call sites.
+
+   This is a layout default, verified by build and by reading the affected
+   components — not by pixel inspection on a device. That is why it is on its
+   own branch rather than bundled with a metadata change. */
+@layer base {
+  button {
+    white-space: nowrap;
+  }
+}
