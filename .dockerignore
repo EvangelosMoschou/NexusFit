@@ -7,7 +7,12 @@
 node_modules
 data
 deploy/backups
-site
+# The Vite demo's SOURCE must stay in the build context: two test files under
+# src/ import from `site/src/` (demoApp.test.tsx, demoMockApi.test.ts), and
+# `next build` type-checks them. Excluding the whole directory failed the Docker
+# build with TS2307 while working locally, where the directory obviously exists.
+# Only its build output is excluded — that is the part worth keeping out.
+site/dist
 docs
 .private
 .omo

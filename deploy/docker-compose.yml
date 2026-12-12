@@ -38,6 +38,13 @@
 x-app-build: &app-build
   context: ..
   dockerfile: deploy/Dockerfile
+  # `target` is NOT optional. The Dockerfile also defines a `backup` stage built
+  # from postgres:17-alpine, and a stage that appears later is the default target.
+  # Without this, Compose silently built the BACKUP image and tagged it
+  # `nexusfit-app`, so the migrate service ran `node deploy/migrate.mjs` inside a
+  # container that has no /app at all and died with MODULE_NOT_FOUND. Verified by
+  # running it.
+  target: runner
   args:
     NEXT_PUBLIC_THEME_PREVIEW: "${NEXT_PUBLIC_THEME_PREVIEW:-0}"
     NEXT_PUBLIC_SITE_URL: "${NEXT_PUBLIC_SITE_URL:-}"
@@ -130,6 +137,11 @@ services:
       # migrations and fatal for the app. The flag makes that intentional rather
       # than surprising.
       ALLOW_MIGRATE_AS_SUPERUSER: "${ALLOW_MIGRATE_AS_SUPERUSER:-1}"
+      # Needed to seed the default tenant, which every table's foreign key
+      # requires. Without a tenant row the database accepts no writes at all, so
+      # this is part of bringing a deployment up rather than an optional extra.
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?ADMIN_PASSWORD is required}"
+      TRAINER_PASSWORD: "${TRAINER_PASSWORD:-}"
     command: ["node", "deploy/migrate.mjs"]
     logging: *app-logging
 

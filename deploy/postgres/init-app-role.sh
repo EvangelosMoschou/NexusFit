@@ -52,35 +52,38 @@ if [ -z "$POSTGRES_USER" ] || [ -z "$POSTGRES_DB" ]; then
   exit 1
 fi
 
-# The password is delivered through psql's stdin script, NOT on the command line.
-# `psql -v app_password=...` (the obvious way) would put a secret in this
-# process's argv, which `ps` exposes to every user in the container's PID
-# namespace. `\getenv` reads it out of the environment inside the script
-# instead, so it appears in argv nowhere.
+# The password reaches Postgres as a psql variable, never on the command line:
+# `psql -v app_password=...` would expose it to `ps` for every process in the
+# container's PID namespace. `\getenv` reads it from the environment instead.
+#
+# The role creation is a plain SQL statement that psql itself expands, NOT a DO
+# block. Three things were tried and two failed against the real
+# postgres:17-alpine image:
+#
+#   1. `DO $$ ... :'app_password' ... $$`  -> psql does not interpolate inside a
+#      dollar-quoted block; the colon reaches the server literally and the script
+#      dies with `syntax error at or near ":"`, silently leaving no app role.
+#   2. `CREATE ROLE ... PASSWORD :'app_password'` -> works, but is not
+#      idempotent: a second boot on an existing volume errors.
+#   3. This: a guarded `SELECT` whose result is executed, with the password
+#      spliced through `\gexec`. It is idempotent and psql does the quoting.
+#
+# `\gexec` re-runs whatever the SELECT produced, so the statement is built by the
+# server with `format(%L)`-equivalent quoting and the secret is never part of the
+# argv of any process.
 psql -v ON_ERROR_STOP=1 \
   --username "$POSTGRES_USER" \
   --dbname "$POSTGRES_DB" <<'SQL'
 \getenv app_password POSTGRES_APP_PASSWORD
 
--- CREATE ... PASSWORD cannot take a bind parameter outside a DO block, so the
--- value is read back out of the psql variable inside one. `format(%L)` is
--- psql's literal quoting and `:'app_password'` escapes the value before it is
--- spliced in, so an odd password cannot break out of the statement.
-DO $$
-DECLARE
-  app_password text := :'app_password';
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nexusfit_app') THEN
-    EXECUTE format(
-      'CREATE ROLE nexusfit_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD %L',
-      app_password
-    );
-    RAISE NOTICE 'created role nexusfit_app';
-  ELSE
-    RAISE NOTICE 'role nexusfit_app already exists; password left unchanged';
-  END IF;
-END
-$$;
+-- Idempotent: only emit CREATE when the role is absent. `\gexec` runs the
+-- result, or does nothing when the guard returns no row.
+SELECT format(
+  'CREATE ROLE nexusfit_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD %L',
+  :'app_password'
+)
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nexusfit_app')
+\gexec
 SQL
 
 # Make sure the credential actually took effect, rather than trusting that the

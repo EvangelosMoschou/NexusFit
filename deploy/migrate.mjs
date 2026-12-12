@@ -235,6 +235,53 @@ async function main() {
         ? "database is up to date"
         : `applied ${appliedNow.length} migration(s)`
     );
+
+    // PROVISION THE DEFAULT TENANT.
+    //
+    // Every table carries `tenant_id ... REFERENCES tenants(id)`, so a database
+    // with migrations but no tenant row accepts no writes at all: the first lead,
+    // check-in or config save fails a foreign key. Verified by running the stack
+    // — `POST /api/leads` returned a generic validation error while the real
+    // cause in the log was `lead_inquiries_tenant_id_fkey`.
+    //
+    // `seedDefaultTenant()` existed and was tested, but nothing in a real
+    // deployment ever called it: the SQLite build seeded on boot, and that hook
+    // was not carried over. This is that hook, in the one place that already runs
+    // exactly once, before the app starts, as the privileged role.
+    const { rows: tenantRows } = await client.query("SELECT count(*)::int AS n FROM tenants");
+    if (tenantRows[0].n === 0) {
+      if (!process.env.ADMIN_PASSWORD) {
+        console.error(
+          "[migrate] No tenant exists and ADMIN_PASSWORD is not set, so the default\n" +
+            "tenant cannot be seeded. Every write requires a tenant row. Set\n" +
+            "ADMIN_PASSWORD, or provision explicitly with: npm run tenant:create"
+        );
+        process.exitCode = 1;
+        return;
+      }
+      // Inlined rather than imported from src/lib/passwordHash.ts: that file is
+      // TypeScript, and this script runs as plain ESM in the container. The
+      // format must stay byte-identical to what `verifyPin` accepts
+      // (`scrypt:<saltHex>:<hashHex>`, 16-byte salt, 32-byte key), so it is
+      // copied verbatim with the same parameters.
+      const { randomBytes, scryptSync } = await import("node:crypto");
+      const hashPinSync = (pin) => {
+        // A fresh salt per call, exactly as src/lib/passwordHash.ts does. Reusing
+        // one would make two tenants with the same password share a hash.
+        const salt = randomBytes(16);
+        const hash = scryptSync(pin, salt, 32);
+        return `scrypt:${salt.toString("hex")}:${hash.toString("hex")}`;
+      };
+      await client.query(
+        `INSERT INTO tenants (id, name, domains, admin_password_hash, created_at)
+         VALUES ('default', 'NexusFit', '[]'::jsonb, $1, now())
+         ON CONFLICT (id) DO NOTHING`,
+        [hashPinSync(process.env.ADMIN_PASSWORD)]
+      );
+      console.log("seeded the default tenant");
+    } else {
+      console.log(`tenants: ${tenantRows[0].n} (left untouched)`);
+    }
   } finally {
     await client.end();
   }
