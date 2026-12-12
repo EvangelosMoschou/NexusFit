@@ -447,9 +447,22 @@ npm run demo:build
 npm audit --omit=dev
 ```
 
-**Promoting:** `git checkout main && git merge --no-ff dev`. Use `--no-ff` so the
-promotion is a single visible commit and the individual changes stay in `dev`'s
-history rather than being flattened into `main`.
+**Promoting:** open a pull request from `dev` to `main` and merge it.
+
+`main` is protected, so a direct `git merge` + `git push` is rejected — verified:
+the push fails with *"Changes must be made through a pull request"*. The
+protection also enforces, on admins as well as everyone else:
+
+- a pull request is required (no direct pushes, no exceptions);
+- six status checks must pass — the Postgres deployment verification, install/
+  typecheck/lint/test, the production audit and SBOM, Gitleaks, CodeQL analysis,
+  and dependency review;
+- the branch must be **up to date** with `main`, so a PR cannot be merged against
+  a stale base;
+- force pushes and branch deletion are refused.
+
+Squash or merge-commit both work; a merge commit is what preserves `dev`'s
+individual changes beneath the promotion.
 
 **Dependency updates** target `dev` through `.github/dependabot.yml`, because a
 version bump is exactly the change that should clear the gate before production —
