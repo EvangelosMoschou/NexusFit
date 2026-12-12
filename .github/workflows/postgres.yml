@@ -1,0 +1,69 @@
+# Postgres deployment verification.
+#
+# The unit suite (run by the Gitea pipeline) uses PGlite: a real Postgres, but
+# in-process, so it never opens a socket. That covers SQL semantics and every RLS
+# policy, and it covers nothing about what actually breaks a deployment — the
+# driver's wire encoding, role authentication over TCP, DDL permission, and the
+# migration runner against a server outside the process.
+#
+# This workflow closes that gap by running the same script the deployment uses
+# against a real postgres:17 service.
+name: Postgres
+
+on:
+  pull_request:
+  push:
+    branches: [main, "feat/**"]
+  workflow_dispatch:
+
+# Least privilege: the job only needs to read the repository.
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify deployment wiring
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: nexusfit
+          POSTGRES_USER: nexusfit_owner
+          POSTGRES_PASSWORD: ci-owner-password
+        ports:
+          - 5432:5432
+        # A health check rather than a fixed sleep: a runner that starts Postgres
+        # slowly would otherwise connect before it accepts connections, and the
+        # job would fail for a reason unrelated to the code under test.
+        options: >-
+          --health-cmd "pg_isready -U nexusfit_owner -d nexusfit"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Applies the six migrations over a real connection, then asserts the
+      # properties the in-process suite cannot prove: the two-role split holds,
+      # the application role cannot run DDL, tenants are isolated over the wire,
+      # an unset tenant sees zero rows, and a foreign-tenant insert is refused.
+      # Exits non-zero on any failure.
+      - name: Verify Postgres
+        run: node scripts/verify-postgres.mjs
+        env:
+          DATABASE_URL: postgres://nexusfit_owner:ci-owner-password@localhost:5432/nexusfit
+          POSTGRES_APP_PASSWORD: ci-app-password

@@ -45,6 +45,7 @@ into the boot sequence.
 npm test                   # 881 tests / 64 files; no database server needed
 npm run check:docs         # docs-vs-code drift
 npm run db:migrate:status  # list applied and pending migrations
+npm run test:postgres  # verify the deployment wiring against a real Postgres
 npm run docker:up          # production stack (needs deploy/.env — see Deployment)
 ```
 

@@ -59,3 +59,55 @@ jobs:
         env:
           SESSION_SECRET: ci-session-secret-1234567890
           ADMIN_PASSWORD: ci-admin-password
+
+  # Everything above runs against PGlite — a real Postgres, but in-process, so no
+  # socket is ever opened. That covers SQL semantics and the RLS policies and
+  # covers nothing about the parts that actually break a deployment: the driver's
+  # wire encoding, role authentication, DDL permission, and the migration runner
+  # against a server outside the process.
+  #
+  # This job closes that gap against a real Postgres service. `scripts/migrate.mjs`
+  # and `scripts/verify-postgres.mjs` are the same files the deployment uses, so
+  # the job exercises the shipped path rather than a CI-only imitation.
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: nexusfit
+          POSTGRES_USER: nexusfit_owner
+          POSTGRES_PASSWORD: ci-owner-password
+        ports:
+          - 5432:5432
+        # `--health-cmd` rather than a fixed sleep: a runner that starts Postgres
+        # slowly would otherwise connect before it accepts connections, and the
+        # job would fail for a reason that has nothing to do with the code.
+        options: >-
+          --health-cmd "pg_isready -U nexusfit_owner -d nexusfit"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Applies the six migrations over a real connection and asserts what the
+      # in-process suite cannot: the two-role split, that the application role
+      # cannot run DDL, tenant isolation over the wire, that an unset tenant sees
+      # zero rows, and that a foreign-tenant insert is refused. Exits non-zero on
+      # any failure.
+      - name: Verify Postgres deployment wiring
+        run: node scripts/verify-postgres.mjs
+        env:
+          DATABASE_URL: postgres://nexusfit_owner:ci-owner-password@localhost:5432/nexusfit
+          POSTGRES_APP_PASSWORD: ci-app-password
