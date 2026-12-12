@@ -4,6 +4,7 @@ import "./globals.css";
 import { defaultGymConfig } from "@/config/gymConfig";
 import { getRepository } from "@/lib/db";
 import { resolveTenantIdFromHeaders } from "@/lib/tenants";
+import { canonicalOrigin } from "@/lib/canonicalUrl";
 import { GymConfigProvider } from "@/components/GymConfigProvider";
 import type { GymConfig } from "@/types";
 
@@ -25,12 +26,18 @@ async function loadTenantGymConfig(): Promise<GymConfig> {
 
 export async function generateMetadata(): Promise<Metadata> {
   const config = await loadTenantGymConfig();
+  // Per-request origin, so each gym declares its OWN canonical URL. A build-time
+  // constant would make every tenant claim the same one, which is a duplicate-
+  // content signal and points social cards at the wrong site.
+  const origin = await canonicalOrigin();
+  const title = `${config.gymName} | Σύγχρονο Γυμναστήριο & Ψηφιακός Βοηθός Προπόνησης`;
+  const description = `${config.description} Εξατομικευμένη προπονητική καθοδήγηση και ομαδικά προγράμματα.`;
+
   return {
-    metadataBase: process.env.NEXT_PUBLIC_SITE_URL
-      ? new URL(process.env.NEXT_PUBLIC_SITE_URL)
-      : undefined,
-    title: `${config.gymName} | Σύγχρονο Γυμναστήριο & Ψηφιακός Βοηθός Προπόνησης`,
-    description: `${config.description} Εξατομικευμένη προπονητική καθοδήγηση και ομαδικά προγράμματα.`,
+    metadataBase: origin ? new URL(origin) : undefined,
+    title,
+    description,
+    alternates: origin ? { canonical: "/" } : undefined,
     manifest: "/manifest.webmanifest",
     icons: {
       icon: "/icons/icon.svg",
@@ -55,11 +62,39 @@ export async function generateMetadata(): Promise<Metadata> {
       config.gymName,
       config.city,
     ],
+    // Explicit indexing policy: the member and admin areas are behind auth and
+    // only produce redirects and 401s for a crawler, which then shows up as soft
+    // 404s in Search Console.
+    robots: {
+      index: true,
+      follow: true,
+      googleBot: { index: true, follow: true, "max-image-preview": "large" },
+    },
     openGraph: {
       title: `${config.gymName} - Γυμναστήριο & Ψηφιακός Βοηθός`,
       description: config.tagline,
       type: "website",
       locale: "el_GR",
+      siteName: config.gymName,
+      // Absolute when the origin is known; `metadataBase` resolves the relative
+      // path otherwise. 1200x630 is what every major consumer expects.
+      url: origin ?? undefined,
+      images: [
+        {
+          url: "/og.png",
+          width: 1200,
+          height: 630,
+          alt: `${config.gymName} — Γυμναστήριο & Ψηφιακός Βοηθός Προπόνησης`,
+        },
+      ],
+    },
+    // Without a `twitter` block, X/Twitter shows a bare URL rather than a card;
+    // it does not fall back to OpenGraph the way Slack and Facebook do.
+    twitter: {
+      card: "summary_large_image",
+      title: `${config.gymName} - Γυμναστήριο & Ψηφιακός Βοηθός`,
+      description: config.tagline,
+      images: ["/og.png"],
     },
   };
 }
